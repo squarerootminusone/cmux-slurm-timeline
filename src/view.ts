@@ -477,11 +477,11 @@ sidebar(() => {
       Text(() => countLine(shownJobs())).font(10).monospaced().color('secondary').lineLimit(1).fixedSize(),
     ]).frame({ width: TRACK }),
     legend(),
+    Divider(),
     zoomBar(),
     axis(),
     Text(() => (shownJobs().length ? '' : openBars().length ? 'No jobs in this range: zoom out.' : 'No jobs from open threads.'))
       .font(11).color('secondary').frame(() => ({ height: shownJobs().length ? 0 : 16 })),
-    Divider(),
   ];
   alignIds(THREAD_IDS);
   const threads = ForEach({ items: shown, key: (t) => t.id }, threadBlock);
