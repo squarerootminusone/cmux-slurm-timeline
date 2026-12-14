@@ -381,7 +381,7 @@ const legendClusters = computed(() => [...new Set([...openBars().map((b) => b.cl
 const familyOf: Record<string, string> = {};
 for (const g of D.groups) familyOf[g.cluster] ??= g.family;
 const PERIODS = [['24h', 24], ['7d', 168], [`${USAGE_DAYS}d`, USAGE_DAYS * 24]] as const;
-const COL_W = 32;
+const COL_W = 34;
 const LANES = ['debug', 'normal'] as const;
 const nameW = computed(() => Math.max(40, ...legendClusters().map((c) => Math.ceil(c.length * 6.4) + 6)));
 
@@ -431,27 +431,34 @@ const right = (w: number, kids: View[]) => HStack({ spacing: 0 }, [Spacer({ minL
 const tableRow = (kids: View[]) => HStack({ spacing: 0 }, [...kids, Spacer({ minLength: 0 })]).frame({ width: TRACK, alignment: 'leading' });
 const mono = (t: Bind<string>, size = 10) => Text(t).font(size).monospaced().lineLimit(1).fixedSize();
 
+const GAP_W = 14;
+const LANE_W = Math.max(56, Math.floor((TRACK - 44 - COL_W * 3 - GAP_W) / 2));
+const left = (w: number, kids: View[]) => HStack({ spacing: 0 }, [...kids, Spacer({ minLength: 0 })]).frame({ width: w });
+const gap = () => Rectangle().fill('clear').frame({ width: GAP_W, height: 1 });
+
 function queueCell(c: () => string, label: (typeof LANES)[number]): View {
   const q = () => queueOf(c());
   const lane = () => q()?.lanes.find((x) => x.label === label);
   const stale = () => !q() || minute() - q()!.okAt > 3600;
-  return HStack({ spacing: 0 }, [
-    mono(() => (lane() ? occText(lane()!) : '-')).weight('semibold').color(() => (lane() ? occColor(lane()!, stale()) : 'tertiary')),
-    mono(() => (lane() ? ' ' + waitText(lane()!, q()!.okAt) : '')).color(() => (stale() ? 'tertiary' : 'secondary')),
-  ]).paddingLeading(6).help(() => laneTip(c(), label, lane(), q()?.okAt ?? 0));
+  return left(LANE_W, [
+    mono(() => (lane() ? occText(lane()!) : '–')).weight('semibold').color(() => (lane() ? occColor(lane()!, stale()) : 'tertiary')),
+    mono(() => (lane() ? '  ' + waitText(lane()!, q()!.okAt) : '')).color(() => (stale() ? 'tertiary' : 'secondary')),
+  ]).help(() => laneTip(c(), label, lane(), q()?.okAt ?? 0));
 }
 
 function legend(): View {
-  return VStack({ spacing: 3, alignment: 'leading' }, [
+  return VStack({ spacing: 4, alignment: 'leading' }, [
     tableRow([
       nameCell(mono('node-h', 9).color('tertiary')),
       ...PERIODS.map((p) => right(COL_W, [mono(p[0], 9).color('tertiary')])),
-      mono('debug · normal', 9).color('tertiary').paddingLeading(6),
+      gap(),
+      ...LANES.map((l) => left(LANE_W, [mono(l, 9).color('tertiary')])),
     ]),
     ForEach({ items: legendClusters, key: (c) => c }, (c) =>
       tableRow([
         nameCell(Text(c).font(10).weight('semibold').color(() => familyOf[c()] ?? 'secondary').lineLimit(1).fixedSize()),
         ...PERIODS.map((p) => right(COL_W, [mono(() => hoursText(c(), p[1])).color('secondary')])),
+        gap(),
         ...LANES.map((l) => queueCell(c, l)),
       ]).help(() => `${c()}: node-hours of all your jobs there, running ones up to now. A job on part of a node counts its share: the larger of its CPU and GPU share.`)),
   ]);
