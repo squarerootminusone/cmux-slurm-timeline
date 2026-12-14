@@ -1,0 +1,339 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { assemble, clusterOfRun, clusterOfSub, type ClusterPoll, type ThreadInput } from './assemble.ts';
+import { openThreads } from './cmux.ts';
+import { fetchBoard, resolveRef, type Board } from './cockpit.ts';
+import { CONFIG_DIR, STATE_FILE, expandHome, loadConfig, type Config } from './config.ts';
+import { pollQueues, type ClusterQueues } from './queues.ts';
+import { pollSlurm, run } from './slurm.ts';
+import { scanTranscript, type Submission, type TranscriptState } from './transcripts.ts';
+import type { PanelData, PanelNotice } from './types.ts';
+
+/* One pass: read threads, scan transcripts, poll schedulers that are due, write the panel.
+   launchd runs it every 30 s; `--watch` loops in the foreground for debugging. */
+
+interface State {
+  /** Bumped when transcript parsing changes, so the next pass re-reads every transcript. */
+  version: number;
+  transcripts: Record<string, TranscriptState>;
+  polls: Record<string, ClusterPoll>;
+  /** Per cluster, jobs found waiting on one a thread owns: child id → parent id. */
+  adopted: Record<string, Record<string, string>>;
+  colors: Record<string, number>;
+  /** Hash of the last panel written, so an unchanged panel is not rewritten (each write reloads it). */
+  written: string;
+  /** When it was written, the view's hash, and the jobs' states in it: see `shouldWrite`. */
+  writtenAt: number;
+  writtenView: string;
+  writtenJobs: Record<string, string>;
+  writtenNotices: string;
+  /** Per cluster: queue lanes (wait estimate, running vs cap). */
+  queues: Record<string, ClusterQueues>;
+  /** When the panel became due for a write that is waiting for a pause in input. */
+  dueSince: number | null;
+}
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const VIEW = path.join(HERE, '..', 'dist', 'view.js');
+
+const STATE_VERSION = 11;
+
+function loadState(): State {
+  const fresh: State = {
+    version: STATE_VERSION, transcripts: {}, polls: {}, adopted: {}, colors: {}, queues: {},
+    written: '', writtenAt: 0, writtenView: '', writtenJobs: {}, writtenNotices: '', dueSince: null,
+  };
+  try {
+    const s = { ...fresh, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) } as State;
+    // Re-read transcripts and re-ask clusters (for fields older polls did not fetch); colours stay.
+    if (s.version !== STATE_VERSION) Object.assign(s, { version: STATE_VERSION, transcripts: {}, polls: {}, adopted: {} });
+    return s;
+  } catch {
+    return fresh;
+  }
+}
+
+function saveState(s: State): void {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  const tmp = `${STATE_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(s));
+  fs.renameSync(tmp, STATE_FILE);
+}
+
+/* How to run a query on a cluster: the configured command, else the ssh prefix or
+   wrapper script of the newest submission that had one. */
+function execFor(cfg: Config, cluster: string, subs: Submission[]): string[] | null {
+  const rule = cfg.clusters.find((c) => c.name === cluster);
+  if (rule?.exec?.length) return rule.exec.map(expandHome);
+  for (const s of [...subs].sort((a, b) => b.at - a.at)) {
+    if (s.ssh) return s.ssh;
+    if (s.wrapper && fs.existsSync(s.wrapper)) return [s.wrapper];
+  }
+  return null;
+}
+
+/* Jobs adopted because they wait on one of these submissions join the same thread, submitted
+   the same way (so the same cluster and the same way in). Chains are followed to the end. */
+export function withFollowers(subs: Submission[], adopted: Record<string, Record<string, string>>, cfg: Config): Submission[] {
+  const out = [...subs];
+  const have = new Set(subs.map((s) => s.jobId));
+  for (let i = 0; i < out.length; i++) {
+    const parent = out[i]!;
+    const kids = adopted[clusterOfSub(parent, cfg.clusters)] ?? {};
+    for (const [child, p] of Object.entries(kids))
+      if (p === parent.jobId && !have.has(child)) {
+        have.add(child);
+        out.push({ ...parent, jobId: child, name: 'follow-up' });
+      }
+  }
+  return out;
+}
+
+async function certNotice(cluster: string, file: string, now: number): Promise<PanelNotice | null> {
+  const r = await run(['ssh-keygen', '-L', '-f', expandHome(file)], 5_000);
+  const m = /Valid: from \S+ to (\S+)/.exec(r.out);
+  if (!m) return null;
+  const until = Math.floor(Date.parse(m[1]!) / 1000);
+  if (until - now > 6 * 3600) return null;
+  return { cluster, level: 'warn', text: 'ssh certificate expires', until };
+}
+
+export async function pass(cfg: Config, state: State, now = Math.floor(Date.now() / 1000)): Promise<PanelData> {
+  const notices: PanelNotice[] = [];
+  const open = await openThreads(cfg.cmux);
+
+  // Transcripts: read only what was appended; forget files no open thread uses.
+  const live = new Set(open.flatMap((t) => t.transcripts));
+  for (const f of Object.keys(state.transcripts)) if (!live.has(f)) delete state.transcripts[f];
+  for (const f of live) state.transcripts[f] = scanTranscript(f, state.transcripts[f]);
+
+  const lookback = now - cfg.lookbackDays * 86400;
+  const threads: ThreadInput[] = open.map((t) => ({
+    workspaceId: t.workspaceId,
+    title: t.title,
+    surfaceId: t.surfaceId,
+    subs: withFollowers(t.transcripts.flatMap((f) => state.transcripts[f]?.subs ?? []).filter((s) => s.at >= lookback), state.adopted, cfg),
+    refs: t.transcripts.flatMap((f) => state.transcripts[f]?.refs ?? []),
+  }));
+
+  let board: Board | null = null;
+  if (cfg.cockpit) {
+    const b = await fetchBoard(cfg.cockpit);
+    if ('board' in b) board = b.board;
+    else notices.push({ cluster: 'cockpit', level: 'warn', text: b.error });
+  }
+
+  // Which job ids to ask each cluster about: submissions not known to be over, and the
+  // allocations that referenced cockpit runs live in.
+  const wanted = new Map<string, { ids: Set<string>; all: Set<string>; subs: Submission[]; fresh: boolean }>();
+  const want = (cluster: string, id: string, sub?: Submission) => {
+    const w = wanted.get(cluster) ?? { ids: new Set<string>(), all: new Set<string>(), subs: [], fresh: false };
+    w.all.add(id);
+    const known = state.polls[cluster]?.jobs[id];
+    const missing = state.polls[cluster]?.missing?.[id];
+    if (!missing && (!known || known.state === 'running' || known.state === 'queued')) w.ids.add(id);
+    // An id the cluster has never been asked about is polled on this pass, not after pollSeconds.
+    if (!missing && !known) w.fresh = true;
+    if (sub) w.subs.push(sub);
+    wanted.set(cluster, w);
+  };
+  for (const t of threads) {
+    for (const s of t.subs) {
+      // Nowhere to ask: no ssh host, wrapper or cluster pattern says where it ran.
+      const c = clusterOfSub(s, cfg.clusters);
+      if (c !== 'unknown') want(c, s.jobId, s);
+    }
+    if (board)
+      for (const ref of t.refs) {
+        const r = resolveRef(board, ref.target, ref.experiment);
+        const c = r?.jobId ? clusterOfRun(r, cfg.clusters) : null;
+        if (r?.jobId && c && (r.status === 'running' || r.status === 'setting-up')) want(c, r.jobId);
+      }
+  }
+
+  // Queues: every cluster with a way in, polled jobs or not, every queueSeconds.
+  const probes = new Map<string, string[]>();
+  for (const rule of cfg.clusters) if (rule.exec?.length) probes.set(rule.name, rule.exec.map(expandHome));
+  for (const [cluster, w] of wanted) if (!probes.has(cluster)) {
+    const exec = execFor(cfg, cluster, w.subs);
+    if (exec) probes.set(cluster, exec);
+  }
+  for (const c of Object.keys(state.queues)) if (!probes.has(c)) delete state.queues[c];
+  const queueProbes = [...probes].map(async ([cluster, exec]) => {
+    const q = (state.queues[cluster] ??= { at: 0, okAt: null, error: null, lanes: [] });
+    if (now - q.at < cfg.queueSeconds) return;
+    q.at = now;
+    const res = await pollQueues(exec, cfg.clusters.find((c) => c.name === cluster)?.lanes);
+    if ('error' in res) q.error = res.error;
+    else Object.assign(q, { okAt: now, error: null, lanes: res.lanes });
+  });
+
+  await Promise.all([
+    ...queueProbes,
+    ...[...wanted].map(async ([cluster, w]) => {
+      const prev = state.polls[cluster] ?? { at: 0, okAt: null, error: null, jobs: {} };
+      state.polls[cluster] = prev;
+      const rule = cfg.clusters.find((c) => c.name === cluster);
+      if (rule?.certFile) {
+        const n = await certNotice(cluster, rule.certFile, now);
+        if (n) notices.push(n);
+      }
+      // Nothing live to ask about: an old failure would otherwise stay up with nothing to retry it.
+      if (!w.ids.size) {
+        prev.error = null;
+        return;
+      }
+      const due = now - prev.at >= cfg.pollSeconds || (w.fresh && !prev.error);
+      if (!due) return;
+      const exec = execFor(cfg, cluster, w.subs);
+      prev.at = now;
+      if (!exec) {
+        prev.error = 'no way to reach it: add an exec command for it in config.json';
+        return;
+      }
+      const owned = new Set([...w.ids, ...w.subs.map((s) => s.jobId), ...Object.keys(prev.jobs)]);
+      const res = await pollSlurm(exec, [...w.ids], owned);
+      if ('error' in res) {
+        prev.error = res.error;
+        return;
+      }
+      prev.okAt = now;
+      prev.error = null;
+      if (res.usage) prev.usage = res.usage;
+      for (const [id, j] of res.jobs) prev.jobs[id] = j;
+      prev.missing ??= {};
+      for (const id of w.ids) if (!res.jobs.has(id)) prev.missing[id] = now;
+      const adopted = (state.adopted[cluster] ??= {});
+      for (const [child, parent] of res.followers) adopted[child] = parent;
+    }),
+  ]);
+  for (const [cluster, p] of Object.entries(state.polls)) {
+    if (!wanted.has(cluster)) {
+      delete state.polls[cluster];
+      delete state.adopted[cluster];
+      continue;
+    }
+    if (p.error) notices.push({ cluster, level: 'warn', text: p.error, since: p.okAt });
+    // Finished jobs older than the lookback are dropped from the cache, unless something still
+    // names them (else they would look new and be asked about on every pass).
+    const named = wanted.get(cluster)!.all;
+    for (const [id, j] of Object.entries(p.jobs)) if ((j.end ?? now) < lookback && !named.has(id)) delete p.jobs[id];
+    for (const [id, at] of Object.entries(p.missing ?? {})) if (at < lookback) delete p.missing![id];
+    for (const child of Object.keys(state.adopted[cluster] ?? {}))
+      if (p.missing?.[child] || (p.jobs[child]?.end ?? now) < lookback) delete state.adopted[cluster]![child];
+  }
+
+  const panel = assemble({
+    now, span: cfg.span, before: cfg.before, after: cfg.after, recent: cfg.recent, track: cfg.track, rules: cfg.clusters,
+    threads, board, polls: state.polls, colors: state.colors, notices, queues: state.queues,
+  });
+  state.colors = panel.colors;
+  const { colors: _colors, ...data } = panel;
+  return data;
+}
+
+/* Every write reloads the panel: cmux freezes for a moment and the zoom resets. So a write goes
+   out at once only for what you would want to see now: a job that is new or changed state, a
+   live job gone, a cluster going dark or coming back, a new view. Everything else (node-hours,
+   ended jobs ageing out, progress beats, lanes reshuffled as time passes) waits for the next
+   such write, or half an hour. */
+const FLUSH_SECONDS = 1800;
+const MIN_WRITE_GAP_SECONDS = 120;
+/* A rewrite reloads the panel, on cmux's main thread: all of cmux stalls for a moment. So a due
+   write waits for a pause in typing and mousing, though not for ever. */
+const IDLE_SECONDS = 10;
+const IDLE_WAIT_MS = 25_000;
+const MAX_DEFER_SECONDS = 300;
+
+export function jobStates(data: PanelData): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const t of data.threads) for (const j of t.jobs) out[j.key] = j.state;
+  return out;
+}
+
+export function shouldWrite(
+  prev: Pick<State, 'writtenAt' | 'writtenView' | 'writtenJobs' | 'writtenNotices'>,
+  jobs: Record<string, string>,
+  notices: string,
+  viewHash: string,
+  now: number
+): boolean {
+  if (viewHash !== prev.writtenView) return true;
+  // An array finishing task by task must not stall cmux every 30 s.
+  if (now - prev.writtenAt < MIN_WRITE_GAP_SECONDS) return false;
+  if (notices !== prev.writtenNotices) return true;
+  for (const [key, st] of Object.entries(jobs)) if (prev.writtenJobs[key] !== st) return true;
+  for (const [key, st] of Object.entries(prev.writtenJobs))
+    if (!(key in jobs) && (st === 'running' || st === 'queued')) return true;
+  return now - prev.writtenAt >= FLUSH_SECONDS;
+}
+
+/** Seconds since the last key or mouse event; Infinity when macOS will not say, so writes still happen. */
+export function idleFromIoreg(out: string): number {
+  const ns = /"HIDIdleTime" = (\d+)/.exec(out)?.[1];
+  return ns ? Number(ns) / 1e9 : Infinity;
+}
+
+async function inputPaused(waitMs: number): Promise<boolean> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const idle = idleFromIoreg(spawnSync('ioreg', ['-c', 'IOHIDSystem', '-d', '1', '-r'], { encoding: 'utf8' }).stdout ?? '');
+    const short = (IDLE_SECONDS - idle) * 1000;
+    if (short <= 0) return true;
+    if (Date.now() + short > deadline) return false;
+    await new Promise((r) => setTimeout(r, short));
+  }
+}
+
+export function renderSidebar(data: PanelData, view: string): string {
+  return `// Written by cmux-jobs (${path.join(HERE, '..')}). Edits are overwritten on the next poll.\n` +
+    `var JOBS = ${JSON.stringify(data)};\n${view}`;
+}
+
+async function main(): Promise<void> {
+  const cfg = loadConfig();
+  const view = fs.readFileSync(VIEW, 'utf8');
+  const once = async () => {
+    const state = loadState();
+    const data = await pass(cfg, state);
+    const text = renderSidebar(data, view);
+    const hash = String(text.length) + ':' + simpleHash(text);
+    const now = Math.floor(Date.now() / 1000);
+    const jobs = jobStates(data);
+    const notices = JSON.stringify([
+      data.notices.map((n) => [n.cluster, n.text, n.level]),
+      Object.entries(data.queues).map(([c, q]) => [c, q.lanes.map((l) => [l.label, l.held, l.cap])]),
+    ]);
+    const viewHash = simpleHash(view);
+    const missing = !fs.existsSync(cfg.sidebarFile);
+    const due = missing || (hash !== state.written && shouldWrite(state, jobs, notices, viewHash, now));
+    state.dueSince = due ? state.dueSince ?? now : null;
+    if (due && (missing || now - state.dueSince! >= MAX_DEFER_SECONDS || await inputPaused(IDLE_WAIT_MS))) {
+      fs.mkdirSync(path.dirname(cfg.sidebarFile), { recursive: true });
+      // In place, not write-and-rename: cmux's hot reload watches the file itself.
+      fs.writeFileSync(cfg.sidebarFile, text);
+      Object.assign(state, { written: hash, writtenAt: now, writtenView: viewHash, writtenJobs: jobs, writtenNotices: notices, dueSince: null });
+    }
+    saveState(state);
+    if (process.argv.includes('--print')) console.log(JSON.stringify(data, null, 1));
+  };
+  if (!process.argv.includes('--watch')) return once();
+  for (;;) {
+    await once().catch((e) => console.error(new Date().toISOString(), e));
+    await new Promise((r) => setTimeout(r, 30_000));
+  }
+}
+
+function simpleHash(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(16);
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]))
+  main().catch((e) => {
+    console.error(new Date().toISOString(), e instanceof Error ? e.stack : e);
+    process.exit(1);
+  });

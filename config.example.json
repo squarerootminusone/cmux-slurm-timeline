@@ -1,0 +1,17 @@
+{
+  "span": 8,
+  "track": 250,
+  "before": 12,
+  "after": 24,
+  "recent": 6,
+  "pollSeconds": 180,
+  "lookbackDays": 7,
+  "cockpit": null,
+  "clusters": [
+    {
+      "name": "MyCluster",
+      "match": ["login\\.mycluster\\.edu", "\\bmycluster\\b"],
+      "exec": ["ssh", "-i", "~/.ssh/id_ed25519", "me@login.mycluster.edu"]
+    }
+  ]
+}

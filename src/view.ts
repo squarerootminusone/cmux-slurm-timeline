@@ -1,0 +1,514 @@
+/// <reference path="./runtime.d.ts" />
+import type { PanelBar, PanelData, PanelJob, PanelNotice, PanelSection, PanelThread } from './types.ts';
+import type { QueueLane } from './queues.ts';
+import { nodeHours, USAGE_DAYS } from './usage.ts';
+import { PAST, SPANS } from './zoom.ts';
+
+/* The panel. The poller prepends `var JOBS = {…}`; everything time-based (bar positions, "now",
+   shading of live jobs, the fitted window, "12 min ago", node-hours) is computed here against the
+   live clock, so the file is only rewritten when the jobs themselves change (each rewrite reloads
+   the panel). Rows are grouped by thread, then by cluster into lanes; colour = block of lanes.
+   The data holds ended jobs as far back as the widest zoom shows; only those in range are built.
+   Each bar is shaded from its start to the last time we heard from the job; the rest, to its
+   expected end, is a pale tint. Thread titles, order and liveness come from cmux's own list. */
+
+declare const JOBS: PanelData;
+
+const D = JOBS;
+const TRACK = D.track;
+const ROW_H = 16;
+const BAR_H = 13;
+const CHAR_W = 5.6; // rough width of one character at font 10
+const TICKS = [0.25, 0.5, 1, 2, 3, 6, 12, 24];
+const MAX_TICKS = 8;
+
+const colorOf: Record<string, string> = {};
+for (const g of D.groups) colorOf[g.key] = g.color;
+
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+const now = computed(() => Math.floor(data.clock()?.epoch ?? Date.now() / 1000));
+const minute = computed(() => Math.floor(now() / 60) * 60);
+
+// ---------------------------------------------------------------------------
+// Threads: only those whose workspace is open, titled and ordered as in cmux.
+type LiveWs = { title: string; index: number; agentSurface: string | null };
+const live = computed(() => {
+  const m = new Map<string, LiveWs>();
+  (data.workspaces() ?? []).forEach((w, i) => {
+    const agent = (w.agents ?? []).find((a) => a.kind === 'claude' && a.surfaceId) ?? (w.agents ?? [])[0];
+    m.set(String(w.id).toUpperCase(), { title: w.title || '', index: w.index ?? i, agentSurface: agent?.surfaceId ?? null });
+  });
+  return m;
+});
+const open = computed(() => {
+  const ws = live();
+  // Without a workspace list (it should always be there) show everything rather than nothing.
+  if (!ws.size) return D.threads;
+  return D.threads
+    .filter((t) => ws.has(t.id))
+    .map((t) => ({ ...t, title: ws.get(t.id)!.title || t.title }))
+    .sort((a, b) => ws.get(a.id)!.index - ws.get(b.id)!.index);
+});
+const openBars = computed(() => open().flatMap((t) => t.sections.flatMap((s) => s.bars)));
+
+function openThread(t: PanelThread): void {
+  cmux('workspace.select', { workspace_id: t.id });
+  const surface = live().get(t.id)?.agentSurface ?? t.surfaceId;
+  if (surface) cmux('surface.focus', { surface_id: surface, workspace_id: t.id });
+}
+
+// ---------------------------------------------------------------------------
+// Zoom: hours across the panel, two thirds in the past; null = fitted to the jobs that are live
+// or ended in the last `recent` hours. A reload (the poller rewrote the file) starts again at the
+// configured span.
+const [span, setSpan] = signal<number | null>(D.span);
+const fitted = computed(() => {
+  const t = minute();
+  const bars = openBars().filter((j) => j.state === 'running' || j.state === 'queued' || j.end >= t - D.recent * 3600);
+  const pastH = Math.max(0, ...bars.map((j) => (t - (j.start ?? t)) / 3600));
+  // A bare Slurm job only has its time limit, an upper bound: fit as if it runs as long again.
+  const endOf = (j: PanelBar) =>
+    j.start === null ? t + j.duration
+      : j.state !== 'running' ? j.end
+      : j.key.startsWith('slurm:') ? Math.min(Math.max(j.end, t), t + Math.max(3600, t - j.start)) : Math.max(j.end, t);
+  const futureH = Math.max(0, ...bars.map((j) => (endOf(j) - t) / 3600));
+  const before = Math.min(D.before, Math.max(1, pastH * 1.05));
+  const after = Math.min(D.after, Math.max(1, futureH * 1.05));
+  const tick = TICKS.find((k) => (before + after) / k <= 6) ?? 24;
+  return { before: Math.ceil(before / tick) * tick, after: Math.ceil(after / tick) * tick };
+});
+const view = computed(() => {
+  const s = span();
+  const { before, after } = s === null ? fitted() : { before: s * PAST, after: s * (1 - PAST) };
+  const tick = TICKS.find((t) => (before + after) / t <= 6) ?? 24;
+  return { before, after, tick };
+});
+const total = () => view().before + view().after;
+const spanLabel = (h: number) => (h < 1 ? Math.round(h * 60) + 'm' : h < 48 ? +h.toFixed(1) + 'h' : Math.round(h / 24) + 'd');
+function zoom(dir: 1 | -1): void {
+  const cur = total();
+  const next = dir < 0 ? [...SPANS].reverse().find((s) => s < cur - 1e-6) : SPANS.find((s) => s > cur + 1e-6);
+  if (next) setSpan(next);
+}
+
+const xAt = (t: number) => {
+  const v = view();
+  return clamp(Math.round(((t - (minute() - v.before * 3600)) / ((v.before + v.after) * 3600)) * TRACK), 0, TRACK);
+};
+const ticks = computed(() => {
+  const v = view();
+  const out: number[] = [];
+  for (let h = -Math.floor(v.before / v.tick) * v.tick; h <= v.after + 1e-9 && out.length < MAX_TICKS; h += v.tick) out.push(h);
+  return out;
+});
+const tickX = (h: number) => Math.round(((h + view().before) / total()) * TRACK);
+const tickLabel = (h: number) => (h === 0 ? 'now' : (h > 0 ? '+' : '−') + spanLabel(Math.abs(h)));
+
+/* Where a job sits in time, with the open ends drawn: a floating queued job from now, a running
+   one at least to now. */
+function extent(j: PanelJob, t: number): [number, number] {
+  const start = j.start ?? t;
+  const end = j.start === null ? t + j.duration : j.state === 'running' ? Math.max(j.end, t) : j.end;
+  return [start, Math.max(end, start)];
+}
+const inRange = (j: PanelJob) => {
+  const t = minute();
+  const v = view();
+  const [a, b] = extent(j, t);
+  return b >= t - v.before * 3600 && a <= t + v.after * 3600;
+};
+
+// Threads with a job in range, and those jobs.
+const shown = computed(() => open().filter((t) => t.sections.some((s) => s.bars.some(inRange))));
+const shownJobs = computed(() => shown().flatMap((t) => t.jobs.filter(inRange)));
+
+// ---------------------------------------------------------------------------
+// Node ids. cmux numbers nodes as they are created (a container after its children), and SwiftUI
+// keeps a view whose id it has seen. A reload that moves a view to a new id rebuilds it, which
+// stalls all of cmux for a second: one new job used to renumber everything after it. So threads,
+// sections, bars and the containers around them start at fixed ids, and a new job rebuilds only
+// itself. A skipped id is a node that is never shown. If the runtime stops exposing ids, this
+// does nothing.
+const THREAD_IDS = 512;
+const SECTION_IDS = 128;
+const BAR_IDS = 14;
+const nextId = () => Number((Rectangle() as View & { __nodeId?: string }).__nodeId?.slice(1));
+function skipIdsTo(target: number): void {
+  while (nextId() < target);
+}
+function alignIds(multiple: number): number {
+  const target = Math.ceil(nextId() / multiple) * multiple;
+  skipIdsTo(target);
+  return target;
+}
+
+// ---------------------------------------------------------------------------
+// Lanes. A thread has a block of lanes per cluster, one lane per GPU it holds at once there; jobs
+// that do not overlap in time share lanes, whichever node they ran on. A job holding several
+// GPUs is one bar several lanes tall.
+const LANE_GAP = 2;
+const laneY = (lane: number) => lane * (ROW_H + LANE_GAP);
+
+interface Geo {
+  x0: number;
+  w: number;
+  shade: number;
+  labelX: number;
+  labelW: number;
+  label: string;
+}
+
+/* Where a bar sits now: a running job past its expected end is drawn up to now, a floating
+   queued one from now; a job alive at the latest poll is shaded up to now. */
+function place(j: PanelBar): { x0: number; w: number; shade: number } {
+  const t = minute();
+  const [start, end] = extent(j, t);
+  const x0 = Math.min(xAt(start), TRACK - 2);
+  const w = Math.min(Math.max(xAt(end), x0 + 4) - x0, TRACK - x0);
+  const shade = j.state === 'queued' ? 0 : clamp(xAt(j.last ?? t) - x0, 0, w);
+  return { x0, w, shade };
+}
+
+/* Labels sit on a bar's top lane: inside it if it fits, else in the free space to its right, then
+   to its left, else squeezed. Each lane is placed newest first, so the latest job gets the room
+   and an older label never runs into a newer bar or label. Keyed by bar. */
+function sectionGeometry(bars: PanelBar[], lanes: number): Map<string, Geo> {
+  const ps = bars.map(place);
+  const out: Geo[] = ps.map((p) => ({ ...p, label: '', labelX: 0, labelW: 0 }));
+  for (let lane = 0; lane < lanes; lane++) {
+    const on = bars.map((_, i) => i).filter((i) => bars[i]!.lane <= lane && lane < bars[i]!.lane + bars[i]!.rows);
+    on.sort((a, b) => ps[a]!.x0 - ps[b]!.x0);
+    let right = TRACK; // left edge of whatever is drawn to the right of the bar being placed
+    for (let n = on.length - 1; n >= 0; n--) {
+      const i = on[n]!;
+      const j = bars[i]!;
+      const p = ps[i]!;
+      if (j.lane !== lane || !j.label) {
+        right = Math.min(right, p.x0);
+        continue;
+      }
+      const label = (j.state === 'failed' ? '✕ ' : '') + j.label;
+      const prev = n ? ps[on[n - 1]!]! : null;
+      const left = prev ? prev.x0 + prev.w + 3 : 0;
+      const bound = right - 3;
+      const textW = Math.ceil(label.length * CHAR_W) + 2;
+      let g: Geo = { ...p, label, labelX: 0, labelW: 0 };
+      if (textW + 8 <= p.w) g = { ...g, labelX: p.x0 + 4, labelW: p.w - 8 };
+      else if (p.x0 + p.w + 4 + textW <= bound) g = { ...g, labelX: p.x0 + p.w + 4, labelW: textW };
+      else if (p.x0 - 4 - textW >= left) g = { ...g, labelX: p.x0 - 4 - textW, labelW: textW };
+      else {
+        // Squeezed: whichever side has more room, and no label at all if it would be just "…".
+        const inside = p.w - 8;
+        const outside = bound - p.x0 - p.w - 4;
+        if (Math.max(inside, outside) >= 24)
+          g = inside >= outside ? { ...g, labelX: p.x0 + 4, labelW: inside } : { ...g, labelX: p.x0 + p.w + 4, labelW: outside };
+      }
+      out[i] = g;
+      right = Math.min(right, p.x0, g.labelW ? g.labelX : TRACK);
+    }
+  }
+  return new Map(bars.map((b, i) => [b.bar, out[i]!]));
+}
+const HIDDEN: Geo = { x0: 0, w: 0, shade: 0, labelX: 0, labelW: 0, label: '' };
+
+/* Every view is a stall when the panel reloads, so nothing here is built from spacer rows. A
+   node's padding sits outside what it draws but inside its tap area, hence the wrapper for what
+   can be tapped; the wrapper itself catches nothing. */
+const at = (x: () => number, y: number, content: View) =>
+  ZStack({ alignment: 'topLeading' }, [content]).paddingLeading(x).paddingTop(y);
+
+/* Gridlines, once per section: a fixed set of slots whose positions follow the zoom; unused
+   slots collapse. */
+function grid(height: number): View[] {
+  return Array.from({ length: MAX_TICKS }, (_, i) =>
+    Rectangle()
+      .fill(() => (ticks()[i] === 0 ? '#7f7f7f80' : '#7f7f7f26'))
+      .frame(() => ({ width: i < ticks().length ? 1 : 0, height }))
+      .marginLeading(() => (i < ticks().length ? tickX(ticks()[i]!) : 0)));
+}
+
+function openJob(j: PanelBar, thread: () => PanelThread): void {
+  if (j.url) openURL(j.url);
+  else openThread(thread());
+}
+
+function bar(j: PanelBar, geo: () => Geo, thread: () => PanelThread): View[] {
+  const color = colorOf[j.group] ?? '#9AA3B2';
+  const tint = color + ({ queued: '1F', running: '40', done: '30', failed: '30' } as const)[j.state];
+  const shadeColor = color + (j.state === 'running' ? 'E6' : '66');
+  const barH = j.rows * ROW_H + (j.rows - 1) * LANE_GAP - (ROW_H - BAR_H);
+  const hover = [j.name, j.cluster, j.jobId ? `job ${j.jobId}` : '', j.rows > 1 ? `${j.rows} lanes` : '', j.state, j.note,
+    j.url ? 'click: open in cockpit' : 'click: go to thread'].filter(Boolean).join(' · ');
+  const menu = [
+    Button(j.url ? 'Open in cockpit' : 'No cockpit run', () => j.url && openURL(j.url)),
+    Button('Go to thread', () => openThread(thread())),
+    Button(j.jobId ? `Copy job id ${j.jobId}` : 'No job id', () => j.jobId && clipboard.write(j.jobId)),
+  ];
+  const shape = at(() => geo().x0, laneY(j.lane) + (ROW_H - BAR_H) / 2,
+    ZStack({ alignment: 'topLeading' }, [
+      RoundedRectangle({ cornerRadius: 3 })
+        .fill(tint)
+        .stroke(j.state === 'queued' ? color : 'clear')
+        .strokeWidth(1)
+        .frame(() => ({ width: geo().w, height: barH })),
+      RoundedRectangle({ cornerRadius: 3 }).fill(shadeColor).frame(() => ({ width: geo().shade, height: barH })),
+    ])
+      .help(hover)
+      .cursor('pointer')
+      .onTap(() => openJob(j, thread))
+      .contextMenu(menu));
+  if (!j.label) return [shape];
+  const text = at(() => geo().labelX, laneY(j.lane),
+    Text(() => geo().label)
+      .font(10)
+      .color(j.state === 'running' || j.state === 'queued' ? 'primary' : 'secondary')
+      .lineLimit(1)
+      .truncation('tail')
+      .frame(() => ({ width: geo().labelW, height: ROW_H, alignment: 'leading' }))
+      .help(hover)
+      .cursor('pointer')
+      .onTap(() => openJob(j, thread))
+      .contextMenu(menu));
+  return [shape, text];
+}
+
+/* One cluster's lanes, as many as the jobs in range need; only the bars in range are built, but
+   each has its slot of ids. Oldest first, so that a new job comes last and moves nothing. */
+function section(sec: PanelSection, lanes: number, thread: () => PanelThread): View {
+  const height = laneY(lanes) - LANE_GAP;
+  const order = [...sec.bars].sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity));
+  const slot = new Map(order.map((b, i) => [b.bar, i]));
+  const bars = computed(() => order.filter(inRange));
+  const geos = computed(() => sectionGeometry(bars(), lanes));
+  alignIds(SECTION_IDS);
+  const stripes = VStack({ spacing: LANE_GAP }, Array.from({ length: lanes }, () => Rectangle().fill('#7f7f7f10').frame({ width: TRACK, height: ROW_H })));
+  const lines = grid(height);
+  const first = alignIds(SECTION_IDS);
+  const rows = ForEach({ items: bars, key: (b) => b.bar }, (b) => {
+    const j = b();
+    skipIdsTo(first + BAR_IDS * slot.get(j.bar)!);
+    return ZStack({ alignment: 'topLeading' }, bar(j, () => geos().get(j.bar) ?? HIDDEN, thread));
+  });
+  alignIds(SECTION_IDS);
+  return ZStack({ alignment: 'topLeading' }, [stripes, ...lines, rows]).frame({ width: TRACK, height });
+}
+
+function threadBlock(t: () => PanelThread): View {
+  // A section is rebuilt when zooming changes how many lanes its jobs in range need.
+  const sections = computed(() =>
+    t().sections.flatMap((sec) => {
+      const bars = sec.bars.filter(inRange);
+      return bars.length ? [{ sec, lanes: Math.max(...bars.map((b) => b.lane + b.rows)) }] : [];
+    }));
+  alignIds(THREAD_IDS);
+  const header =
+    HStack({ spacing: 6 }, [
+      Text(() => t().title).font(11).weight('semibold').lineLimit(1).truncation('tail'),
+      Spacer({ minLength: 4 }),
+      Text(() => countLine(t().jobs.filter(inRange))).font(9).monospaced().color('tertiary').lineLimit(1).fixedSize().layoutPriority(2),
+    ])
+      .frame({ width: TRACK })
+      .paddingTop(6)
+      .hoverBackground('#7f7f7f1a')
+      .cornerRadius(4)
+      .help('Open this thread')
+      .cursor('pointer')
+      .onTap(() => openThread(t()));
+  const rows = ForEach({ items: sections, key: (s) => `${s.sec.cluster}:${s.lanes}` }, (s) => section(s().sec, s().lanes, t));
+  alignIds(THREAD_IDS);
+  return VStack({ spacing: 2, alignment: 'leading' }, [header, VStack({ spacing: 4, alignment: 'leading' }, [rows])]);
+}
+
+function countLine(jobs: PanelJob[]): string {
+  const n = (s: string) => jobs.filter((j) => j.state === s).length;
+  const parts = [[n('running'), 'run'], [n('queued'), 'queued'], [n('done') + n('failed'), 'ended']] as const;
+  return parts.filter(([c]) => c).map(([c, w]) => `${c} ${w}`).join(' · ');
+}
+
+// ---------------------------------------------------------------------------
+// Header: counts, zoom, axis, legend.
+function chip(label: Bind<string>, tip: string, onTap: () => void, active: () => boolean = () => false): View {
+  return Text(label)
+    .font(10)
+    .monospaced()
+    .weight('semibold')
+    .color(() => (active() ? 'primary' : 'secondary'))
+    .paddingHorizontal(5)
+    .paddingVertical(1)
+    .cornerRadius(4)
+    .background(() => (active() ? '#7f7f7f33' : '#7f7f7f14'))
+    .hoverBackground('#7f7f7f33')
+    .help(tip)
+    .cursor('pointer')
+    .onTap(onTap);
+}
+
+function zoomBar(): View {
+  return HStack({ spacing: 4 }, [
+    chip('−', 'Zoom out', () => zoom(1)),
+    Text(() => spanLabel(total())).font(10).monospaced().color('secondary').frame({ width: 34, alignment: 'center' }),
+    chip('+', 'Zoom in', () => zoom(-1)),
+    chip('fit', `Fit live jobs and those ended in the last ${D.recent} h`, () => setSpan(null), () => span() === null),
+    Spacer({ minLength: 4 }),
+  ]).frame({ width: TRACK });
+}
+
+function axis(): View {
+  return ZStack({ alignment: 'topLeading' }, [
+    Rectangle().fill('clear').frame({ width: TRACK, height: 12 }),
+    ...Array.from({ length: MAX_TICKS }, (_, i) => {
+      const label = () => (i < ticks().length ? tickLabel(ticks()[i]!) : '');
+      const w = () => label().length * 6;
+      return Text(label)
+        .font(9)
+        .monospaced()
+        .color(() => (ticks()[i] === 0 ? 'secondary' : 'tertiary'))
+        .frame(() => ({ width: w(), height: 12 }))
+        .marginLeading(() => (i < ticks().length ? clamp(tickX(ticks()[i]!) - w() / 2, 0, TRACK - w()) : 0));
+    }),
+  ]);
+}
+
+/* Node-hours per cluster your open threads used: every allocation of yours there (not only those
+   a thread submitted) over the last day, week and month, counted live so running jobs tick up. */
+const legendClusters = computed(() => [...new Set(openBars().map((b) => b.cluster))].sort());
+const familyOf: Record<string, string> = {};
+for (const g of D.groups) familyOf[g.cluster] ??= g.family;
+const PERIODS = [['24 h', 24], ['7 d', 168], ['30 d', USAGE_DAYS * 24]] as const;
+const COL_W = 44;
+const nameW = computed(() => Math.max(44, ...legendClusters().map((c) => Math.ceil(c.length * 6.4) + 6)));
+
+function hoursText(c: string, hours: number): string {
+  const spans = D.usage[c];
+  if (!spans?.length) return '–';
+  const v = nodeHours(spans, minute(), hours);
+  return v === 0 ? '0' : v < 10 ? v.toFixed(1) : String(Math.round(v));
+}
+
+function usageRow(name: View, cells: ((p: (typeof PERIODS)[number]) => View)): View {
+  return HStack({ spacing: 0 }, [
+    HStack({ spacing: 0 }, [name, Spacer({ minLength: 0 })]).frame(() => ({ width: nameW() })),
+    ...PERIODS.map((p) => HStack({ spacing: 0 }, [Spacer({ minLength: 0 }), cells(p)]).frame({ width: COL_W })),
+    Spacer({ minLength: 0 }),
+  ]).frame({ width: TRACK, alignment: 'leading' });
+}
+
+function legend(): View {
+  return VStack({ spacing: 3, alignment: 'leading' }, [
+    usageRow(
+      Text('node-h').font(9).monospaced().color('tertiary').lineLimit(1).fixedSize(),
+      (p) => Text(p[0]).font(9).monospaced().color('tertiary').lineLimit(1).fixedSize()
+    ),
+    ForEach({ items: legendClusters, key: (c) => c }, (c) =>
+      usageRow(
+        Text(c).font(10).weight('semibold').color(() => familyOf[c()] ?? 'secondary').lineLimit(1).fixedSize(),
+        (p) => Text(() => hoursText(c(), p[1])).font(10).monospaced().color('secondary').lineLimit(1).fixedSize()
+      ).help(() => `${c()}: node-hours of all your jobs there, running ones up to now. A job on part of a node counts its share: the larger of its CPU and GPU share.`)),
+  ]);
+}
+
+/* Queues: per cluster and lane, the wait a one-node job would have had at the last probe, then
+   your running jobs (or GPUs/nodes, whatever the cap counts) against your per-user cap. */
+const queueClusters = Object.keys(D.queues ?? {});
+const LANE_ORDER = ['debug', 'normal'];
+const laneLabels = [...new Set(queueClusters.flatMap((c) => D.queues[c]!.lanes.map((l) => l.label)))]
+  .sort((a, b) => ((LANE_ORDER.indexOf(a) + 1 || 99) - (LANE_ORDER.indexOf(b) + 1 || 99)) || a.localeCompare(b))
+  .slice(0, 3);
+const Q_COL_W = 64;
+const qNameW = Math.max(44, ...queueClusters.map((c) => Math.ceil(c.length * 6.4) + 6));
+
+function waitText(l: QueueLane, at: number): string {
+  if (l.start === null) return '?';
+  const s = l.start - at;
+  return s < 60 ? 'now' : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${+(s / 3600).toFixed(s < 36000 ? 1 : 0)}h` : `${Math.round(s / 86400)}d`;
+}
+const UNIT = { jobs: '', gpus: 'g', nodes: 'n' } as const;
+function laneCell(l: QueueLane | undefined, at: number): string {
+  if (!l) return '';
+  return `${waitText(l, at)} ${l.held}${l.cap === null ? '' : '/' + l.cap + UNIT[l.unit]}`;
+}
+function laneTip(c: string, l: QueueLane | undefined, at: number): string {
+  if (!l) return `${c}: no such lane`;
+  const unit = l.unit === 'jobs' ? 'running jobs' : l.unit === 'gpus' ? 'GPUs held' : 'nodes held';
+  return [
+    `${c} ${l.label} (${l.where})`,
+    l.start === null ? `wait: no estimate (${l.err})` : `wait for a 1-node job: ${waitText(l, at)} (sbatch --test-only)`,
+    l.cap === null ? `${l.running} running, no per-user cap` : `${l.held}/${l.cap} ${unit} (per-user cap)` + (l.held >= l.cap ? ': at the cap, a new job waits for yours' : ''),
+    `${l.pending} waiting` + (l.submitCap === null ? '' : `, ${l.running + l.pending}/${l.submitCap} submitted`),
+    `as of ${ago(minute() - at)} ago`,
+  ].join(' · ');
+}
+
+function queueRow(name: View, cells: (label: string) => View): View {
+  return HStack({ spacing: 0 }, [
+    HStack({ spacing: 0 }, [name, Spacer({ minLength: 0 })]).frame({ width: qNameW }),
+    ...laneLabels.map((lb) => HStack({ spacing: 0 }, [Spacer({ minLength: 0 }), cells(lb)]).frame({ width: Q_COL_W })),
+    Spacer({ minLength: 0 }),
+  ]).frame({ width: TRACK, alignment: 'leading' });
+}
+
+function queues(): View {
+  if (!queueClusters.length || !laneLabels.length) return Rectangle().fill('clear').frame({ width: 0, height: 0 });
+  return VStack({ spacing: 3, alignment: 'leading' }, [
+    queueRow(
+      Text('wait run').font(9).monospaced().color('tertiary').lineLimit(1).fixedSize(),
+      (lb) => Text(lb).font(9).monospaced().color('tertiary').lineLimit(1).fixedSize()
+    ),
+    ...queueClusters.map((c) => {
+      const q = D.queues[c]!;
+      // An old answer (cluster unreachable since) is dimmed.
+      const stale = () => minute() - q.okAt > 3600;
+      return queueRow(
+        Text(c).font(10).weight('semibold').color(() => (stale() ? 'tertiary' : familyOf[c] ?? 'secondary')).lineLimit(1).fixedSize(),
+        (lb) => {
+          const l = q.lanes.find((x) => x.label === lb);
+          const full = l && l.cap !== null && l.held >= l.cap;
+          return Text(() => laneCell(l, q.okAt)).font(10).monospaced()
+            .color(() => (stale() ? 'tertiary' : full ? 'orange' : 'secondary')).lineLimit(1).fixedSize()
+            .help(() => laneTip(c, l, q.okAt));
+        }
+      );
+    }),
+  ]);
+}
+
+function ago(s: number): string {
+  return s < 3600 ? `${Math.max(1, Math.round(s / 60))} min` : s < 86400 ? `${(s / 3600).toFixed(1)} h` : `${Math.round(s / 86400)} d`;
+}
+
+function noticeText(n: PanelNotice): string {
+  const t = minute();
+  let text = `${n.cluster}: ${n.text}`;
+  if (n.until !== undefined) text += n.until <= t ? ' (expired)' : ` in ${ago(n.until - t)}`;
+  if (n.since !== undefined) text += n.since === null ? ' (never answered)' : ` (last answer ${ago(t - n.since)} ago)`;
+  return (n.level === 'warn' ? '⚠ ' : '') + text;
+}
+
+sidebar(() => {
+  const head = [
+    HStack({ spacing: 6 }, [
+      Text('Jobs').font(13).weight('semibold'),
+      Spacer({ minLength: 4 }),
+      Text(() => countLine(shownJobs())).font(10).monospaced().color('secondary').lineLimit(1).fixedSize(),
+    ]).frame({ width: TRACK }),
+    zoomBar(),
+    axis(),
+    legend(),
+    queues(),
+    Text(() => (shownJobs().length ? '' : openBars().length ? 'No jobs in this range: zoom out.' : 'No jobs from open threads.'))
+      .font(11).color('secondary').frame(() => ({ height: shownJobs().length ? 0 : 16 })),
+    Divider(),
+  ];
+  alignIds(THREAD_IDS);
+  const threads = ForEach({ items: shown, key: (t) => t.id }, threadBlock);
+  alignIds(THREAD_IDS);
+  const notices = D.notices.map((n) =>
+    Text(() => noticeText(n))
+      .font(10)
+      .color(n.level === 'warn' ? 'orange' : 'secondary')
+      .frame({ width: TRACK, alignment: 'leading' }));
+  return VStack({ spacing: 6, alignment: 'leading' }, [...head, threads, ...notices, Spacer()])
+    .paddingHorizontal(10)
+    .paddingTop(8)
+    .frame({ maxWidth: 'infinity', alignment: 'leading' });
+});
