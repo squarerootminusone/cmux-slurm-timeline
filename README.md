@@ -1,4 +1,4 @@
-# cmux-jobs
+# see-slurm-cmux
 
 Slurm jobs panel for the cmux sidebar.
 
