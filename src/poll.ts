@@ -307,10 +307,12 @@ async function main(): Promise<void> {
       Object.entries(data.queues).map(([c, q]) => [c, q.lanes.map((l) => [l.label, l.held, l.cap])]),
     ]);
     const viewHash = simpleHash(view);
+    // --now: write at once, no waiting for a pause in input (after a change to the panel).
+    const force = process.argv.includes('--now');
     const missing = !fs.existsSync(cfg.sidebarFile);
-    const due = missing || (hash !== state.written && shouldWrite(state, jobs, notices, viewHash, now));
+    const due = missing || force || (hash !== state.written && shouldWrite(state, jobs, notices, viewHash, now));
     state.dueSince = due ? state.dueSince ?? now : null;
-    if (due && (missing || now - state.dueSince! >= MAX_DEFER_SECONDS || await inputPaused(IDLE_WAIT_MS))) {
+    if (due && (missing || force || now - state.dueSince! >= MAX_DEFER_SECONDS || await inputPaused(IDLE_WAIT_MS))) {
       fs.mkdirSync(path.dirname(cfg.sidebarFile), { recursive: true });
       // In place, not write-and-rename: cmux's hot reload watches the file itself.
       fs.writeFileSync(cfg.sidebarFile, text);
