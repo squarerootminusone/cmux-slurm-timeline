@@ -14,3 +14,6 @@ See what slurm jobs your cmux is currently running.
 - Queues: `sbatch --test-only` (submits nothing) gives the wait for debug and normal, and your QOS
   caps (`sacctmgr`) give the `X/Y`.
 - Jobs no open thread mentions are not shown.
+- Every queue check is also appended to `~/.config/cmux-jobs/history/YYYY-MM.jsonl`: wait and use per lane,
+  and per partition the nodes allocated/idle/other/total (`sinfo`) and everyone's running/pending jobs
+  (`squeue`; blank where the cluster shows only yours). Failed checks are kept. `node src/history.ts` prints CSV.

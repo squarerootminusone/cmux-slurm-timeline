@@ -8,6 +8,7 @@ import { classify, DEFAULT_CLUSTERS, type ClusterRule } from '../src/config.ts';
 import { threadsFromSessions } from '../src/cmux.ts';
 import { nodeHours, parseUsage, SIZES_SPLIT } from '../src/usage.ts';
 import { HISTORY_HOURS } from '../src/zoom.ts';
+import { appendHistory, readHistory, toCsv } from '../src/history.ts';
 import { lanesFor, laneUse, optionOf, parseInfo, parseTest, testQuery } from '../src/queues.ts';
 import { followersIn, gpusIn, limitSeconds, parseQuery, QUERY_SPLIT, stateOf } from '../src/slurm.ts';
 import { jobIdsIn, jobNameOf, runsSbatch, sbatchTarget, scanTranscript, shellWords, sshPrefix, stripHeredocs, wrapperOf } from '../src/transcripts.ts';
@@ -491,4 +492,20 @@ test('queues: test-only start estimates and submit-filter refusals', () => {
   assert.equal(parseTest('sbatch: error: Batch job submission failed: Invalid account').err, 'Batch job submission failed: Invalid account');
   assert.equal(optionOf(['--partition=x', '-qfoo'], '-q', '--qos'), 'foo');
   assert.equal(optionOf(['--partition=x'], '-p', '--partition'), 'x');
+});
+
+test('history: partition load from sinfo and squeue counts, kept as JSON lines and exported as CSV', () => {
+  const info = parseInfo(['PartitionName=gpu Default=YES State=UP', '', '', '', '', 'gpu|gpu:4', '', 'gpu|300/20/8/328\ncpu|1/2/0/3', 'gpu|RUNNING|250\ngpu,cpu|PENDING|7\ngpu|PENDING|40'].join(`\n${Q}\n`));
+  assert.deepEqual(info.load.gpu, { alloc: 300, idle: 20, other: 8, total: 328, running: 250, pending: 47 });
+  const hidden = parseInfo(['PartitionName=gpu Default=YES State=UP', '', '', '1|gpu|normal|RUNNING|1', '', '', '', 'gpu|1/0/0/1', 'gpu|RUNNING|1'].join(`\n${Q}\n`));
+  assert.deepEqual([hidden.load.gpu!.running, hidden.load.gpu!.pending], [null, null], 'only your own jobs visible');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cmuxj-hist-'));
+  const lane = { label: 'debug', where: 'gpu', start: 1000 + 600, err: '', unit: 'jobs' as const, held: 1, cap: 1, running: 1, pending: 0, submitCap: 2 };
+  appendHistory({ t: 1000, cluster: 'X', lanes: [lane], load: { gpu: info.load.gpu! } }, dir);
+  appendHistory({ t: 1600, cluster: 'X', error: 'ssh: connect timed out, again' }, dir);
+  const csv = toCsv(readHistory(dir)).trim().split('\n');
+  assert.equal(csv.length, 4);
+  assert.equal(csv[1], '1970-01-01T00:16:40.000Z,X,lane,debug,10,1,1,jobs,1,0,,,,,,,');
+  assert.equal(csv[2], '1970-01-01T00:16:40.000Z,X,partition,gpu,,,,,,,300,20,8,328,250,47,');
+  assert.match(csv[3]!, /,error,.*"ssh: connect timed out, again"$/);
 });

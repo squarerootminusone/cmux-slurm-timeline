@@ -6,6 +6,7 @@ import { assemble, clusterOfRun, clusterOfSub, type ClusterPoll, type ThreadInpu
 import { openThreads } from './cmux.ts';
 import { fetchBoard, resolveRef, type Board } from './cockpit.ts';
 import { CONFIG_DIR, STATE_FILE, expandHome, loadConfig, type Config } from './config.ts';
+import { appendHistory } from './history.ts';
 import { pollQueues, type ClusterQueues } from './queues.ts';
 import { pollSlurm, run } from './slurm.ts';
 import { scanTranscript, type Submission, type TranscriptState } from './transcripts.ts';
@@ -168,6 +169,11 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
     const res = await pollQueues(exec, cfg.clusters.find((c) => c.name === cluster)?.lanes);
     if ('error' in res) q.error = res.error;
     else Object.assign(q, { okAt: now, error: null, lanes: res.lanes });
+    try {
+      appendHistory('error' in res ? { t: now, cluster, error: res.error } : { t: now, cluster, lanes: res.lanes, load: res.load });
+    } catch (e) {
+      console.error(new Date().toISOString(), 'history:', e);
+    }
   });
 
   await Promise.all([
@@ -292,6 +298,34 @@ export function renderSidebar(data: PanelData, view: string): string {
     `var JOBS = ${JSON.stringify(data)};\n${view}`;
 }
 
+/* One pass at a time: launchd every 30 s and a manual --now could otherwise both probe and both
+   append to the history. A lock older than LOCK_STALE_MS is left over from a crash. */
+const LOCK = path.join(CONFIG_DIR, 'poll.lock');
+const LOCK_STALE_MS = 5 * 60_000;
+function lock(): boolean {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  try {
+    if (Date.now() - fs.statSync(LOCK).mtimeMs > LOCK_STALE_MS) fs.rmSync(LOCK, { force: true });
+  } catch {
+    // no lock
+  }
+  try {
+    fs.writeFileSync(LOCK, String(process.pid), { flag: 'wx' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+const unlock = () => fs.rmSync(LOCK, { force: true });
+
+async function waitForLock(maxMs: number): Promise<boolean> {
+  for (const end = Date.now() + maxMs; !lock(); ) {
+    if (Date.now() > end) return false;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return true;
+}
+
 async function main(): Promise<void> {
   const cfg = loadConfig();
   const view = fs.readFileSync(VIEW, 'utf8');
@@ -321,9 +355,18 @@ async function main(): Promise<void> {
     saveState(state);
     if (process.argv.includes('--print')) console.log(JSON.stringify(data, null, 1));
   };
-  if (!process.argv.includes('--watch')) return once();
+  // A manual --now waits for a running pass; launchd's next tick just skips.
+  const locked = async (fn: () => Promise<void>) => {
+    if (!(await waitForLock(process.argv.includes('--now') ? 90_000 : 0))) return;
+    try {
+      await fn();
+    } finally {
+      unlock();
+    }
+  };
+  if (!process.argv.includes('--watch')) return locked(once);
   for (;;) {
-    await once().catch((e) => console.error(new Date().toISOString(), e));
+    await locked(once).catch((e) => console.error(new Date().toISOString(), e));
     await new Promise((r) => setTimeout(r, 30_000));
   }
 }

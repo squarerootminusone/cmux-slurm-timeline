@@ -55,10 +55,20 @@ export const INFO_QUERY = [
   `sinfo -h -o '%P|%G' 2>/dev/null`,
   `echo ${SPLIT}`,
   'sacctmgr -n -P show user "$USER" format=DefaultAccount 2>/dev/null',
+  `echo ${SPLIT}`,
+  // Cluster-wide load, for the history: nodes allocated/idle/other/total, and everyone's jobs
+  // running and pending per partition (counted there, so a busy queue sends back a few lines).
+  `sinfo -h -o '%R|%F' 2>/dev/null`,
+  `echo ${SPLIT}`,
+  `squeue -h -t R,PD -o '%P|%T' 2>/dev/null | awk '{c[$0]++} END {for (k in c) print k "|" c[k]}'`,
 ].join('; ');
 
 interface Partition { name: string; isDefault: boolean; up: boolean; qos: string | null; gpus: boolean }
 interface Qos { maxJobs: number | null; maxSubmit: number | null; gpus: number | null; nodes: number | null }
+/** One partition's load: nodes by state, and everyone's jobs. */
+/** running/pending are null where squeue shows only your own jobs (PrivateData=jobs). */
+export interface PartitionLoad { alloc: number; idle: number; other: number; total: number; running: number | null; pending: number | null }
+
 interface MyJob { id: string; partitions: string[]; qos: string; state: string; nodes: number; gpus: number }
 
 export interface ClusterInfo {
@@ -72,6 +82,7 @@ export interface ClusterInfo {
   /** Your default account, else the first non-root one: some clusters refuse any job without -A. */
   account: string | null;
   jobs: MyJob[];
+  load: Record<string, PartitionLoad>;
 }
 
 const num = (s: string | undefined): number | null => (s && /^\d+$/.test(s.trim()) ? +s : null);
@@ -81,7 +92,7 @@ const tres = (s: string, key: RegExp): number | null => {
 };
 
 export function parseInfo(out: string): ClusterInfo {
-  const [parts = '', qosText = '', assoc = '', queue = '', running = '', sinfo = '', defAcct = ''] = out.split(SPLIT);
+  const [parts = '', qosText = '', assoc = '', queue = '', running = '', sinfo = '', defAcct = '', nodes = '', everyone = ''] = out.split(SPLIT);
   const gpuParts = new Set<string>();
   for (const line of sinfo.split('\n')) {
     const [p, g = ''] = line.trim().split('|');
@@ -134,7 +145,28 @@ export function parseInfo(out: string): ClusterInfo {
     if (!id || !state) continue;
     jobs.push({ id, partitions: p.split(','), qos: q, state, nodes: num(nodes) ?? 1, gpus: gpusOf.get(id) ?? 0 });
   }
-  return { partitions, qos, allowed, defaultQos: (account && defaultQosOf.get(account)) || defaultQos || [...allowed][0] || 'normal', defaultQosOf, account, jobs };
+  const load: Record<string, PartitionLoad> = {};
+  const at = (p: string) => (load[p] ??= { alloc: 0, idle: 0, other: 0, total: 0, running: 0, pending: 0 });
+  for (const line of nodes.split('\n')) {
+    const [p, f = ''] = line.trim().split('|');
+    const n = f.split('/').map(Number);
+    if (!p || n.length !== 4 || n.some((x) => !Number.isFinite(x))) continue;
+    Object.assign(at(p), { alloc: n[0], idle: n[1], other: n[2], total: n[3] });
+  }
+  let seen = 0;
+  for (const line of everyone.split('\n')) {
+    const [p, state = '', count = ''] = line.trim().split('|');
+    const n = Number(count);
+    if (!p || !Number.isFinite(n)) continue;
+    // A job pending on several partitions counts once, on the first.
+    const l = at(p.split(',')[0]!);
+    if (state === 'RUNNING') l.running! += n;
+    else if (state === 'PENDING') l.pending! += n;
+    seen += n;
+  }
+  // Nobody's jobs, or only yours: the cluster hides the others, so the counts say nothing.
+  if (seen <= jobs.length) for (const l of Object.values(load)) Object.assign(l, { running: null, pending: null });
+  return { load, partitions, qos, allowed, defaultQos: (account && defaultQosOf.get(account)) || defaultQos || [...allowed][0] || 'normal', defaultQosOf, account, jobs };
 }
 
 /* `-p x`, `--partition=x`, `-q x`, `--qos x`. */
@@ -229,16 +261,20 @@ export function laneUse(info: ClusterInfo, lane: LaneRule): Omit<QueueLane, 'sta
   return { where, unit: 'jobs', held: running, cap: null, running, pending: mine.length - running, submitCap: null };
 }
 
-export async function pollQueues(exec: string[], overrides: LaneRule[] = []): Promise<{ lanes: QueueLane[] } | { error: string }> {
+export async function pollQueues(
+  exec: string[],
+  overrides: LaneRule[] = []
+): Promise<{ lanes: QueueLane[]; load: Record<string, PartitionLoad> } | { error: string }> {
   const ssh = withPooling(exec);
   const r = await run([...ssh, INFO_QUERY]);
   if (!r.out.includes(SPLIT)) return { error: (r.err.trim().split('\n').pop() ?? 'no answer').slice(0, 160) };
   const info = parseInfo(r.out);
   const lanes = lanesFor(info, overrides);
-  if (!lanes.length) return { lanes: [] };
+  if (!lanes.length) return { lanes: [], load: info.load };
   const t = await run([...ssh, testQuery(info, lanes)]);
   const answers = t.out.split(TEST_SPLIT);
   return {
+    load: info.load,
     lanes: lanes.map((l, i) => ({
       label: l.label,
       ...(answers[i] !== undefined && i < answers.length - 1 ? parseTest(answers[i]!) : { start: null, err: 'no answer' }),
