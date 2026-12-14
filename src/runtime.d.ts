@@ -19,6 +19,8 @@ interface View {
   marginLeading(n: Bind<number>): View;
   background(c: Bind<string>): View;
   hoverBackground(c: string): View;
+  /** Shown only while the nearest ancestor with hoverBackground is hovered (opacity, so layout holds). */
+  showOnHover(): View;
   cornerRadius(n: number): View;
   opacity(n: Bind<number>): View;
   frame(f: Bind<Record<string, number | string>>): View;

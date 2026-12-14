@@ -244,6 +244,10 @@ function bar(j: PanelBar, geo: () => Geo, thread: () => PanelThread): View[] {
     Button('Go to thread', () => openThread(thread())),
     Button(j.jobId ? `Copy job id ${j.jobId}` : 'No job id', () => j.jobId && clipboard.write(j.jobId)),
   ];
+  // The name, shown while the bar is hovered when its own label is missing or cut short. It hangs
+  // out of the bar's frame, so only the bar itself tracks the hover.
+  const name = (j.state === 'failed' ? '✕ ' : '') + j.name;
+  const cut = () => !geo().labelW || geo().labelW < Math.ceil(geo().label.length * CHAR_W) + 2 || geo().label !== name;
   const shape = at(() => geo().x0, laneY(j.lane) + (ROW_H - BAR_H) / 2,
     ZStack({ alignment: 'topLeading' }, [
       RoundedRectangle({ cornerRadius: 3 })
@@ -252,7 +256,18 @@ function bar(j: PanelBar, geo: () => Geo, thread: () => PanelThread): View[] {
         .strokeWidth(1)
         .frame(() => ({ width: geo().w, height: barH })),
       RoundedRectangle({ cornerRadius: 3 }).fill(shadeColor).frame(() => ({ width: geo().shade, height: barH })),
+      Text(() => (cut() ? name : ''))
+        .font(10)
+        .color('white')
+        .lineLimit(1)
+        .fixedSize()
+        .paddingHorizontal(4)
+        .background(() => (cut() ? '#1f1f1fee' : 'clear'))
+        .cornerRadius(3)
+        .showOnHover(),
     ])
+      .frame(() => ({ width: geo().w, height: barH }))
+      .hoverBackground('#00000001')
       .help(hover)
       .cursor('pointer')
       .onTap(() => openJob(j, thread))
