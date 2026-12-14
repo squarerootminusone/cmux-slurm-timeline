@@ -299,13 +299,22 @@ export function renderSidebar(data: PanelData, view: string): string {
 }
 
 /* One pass at a time: launchd every 30 s and a manual --now could otherwise both probe and both
-   append to the history. A lock older than LOCK_STALE_MS is left over from a crash. */
+   append to the history. The lock holds the pid; it is stale only when that process is gone, and
+   a pass removes it only while it is still its own. */
 const LOCK = path.join(CONFIG_DIR, 'poll.lock');
-const LOCK_STALE_MS = 5 * 60_000;
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
 function lock(): boolean {
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
   try {
-    if (Date.now() - fs.statSync(LOCK).mtimeMs > LOCK_STALE_MS) fs.rmSync(LOCK, { force: true });
+    const pid = Number(fs.readFileSync(LOCK, 'utf8'));
+    if (!pid || !alive(pid)) fs.rmSync(LOCK, { force: true });
   } catch {
     // no lock
   }
@@ -316,7 +325,13 @@ function lock(): boolean {
     return false;
   }
 }
-const unlock = () => fs.rmSync(LOCK, { force: true });
+function unlock(): void {
+  try {
+    if (Number(fs.readFileSync(LOCK, 'utf8')) === process.pid) fs.rmSync(LOCK, { force: true });
+  } catch {
+    // already gone
+  }
+}
 
 async function waitForLock(maxMs: number): Promise<boolean> {
   for (const end = Date.now() + maxMs; !lock(); ) {

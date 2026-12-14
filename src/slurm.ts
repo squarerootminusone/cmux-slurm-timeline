@@ -149,6 +149,10 @@ export function withPooling(exec: string[]): string[] {
     // macOS's tmpdir is too long for a unix socket path (104 bytes), so use /tmp.
     '-o', 'ControlPath=/tmp/cmuxj-%C',
     '-o', 'ControlPersist=15m',
+    // A master whose connection died (VPN drop, network change) is dropped in ~20 s instead of
+    // hanging every later poll until TCP gives up.
+    '-o', 'ServerAliveInterval=10',
+    '-o', 'ServerAliveCountMax=2',
     ...exec.slice(1),
   ];
 }
