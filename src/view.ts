@@ -342,7 +342,7 @@ function countLine(jobs: PanelJob[]): string {
 
 // ---------------------------------------------------------------------------
 // Header: counts, zoom, axis, legend.
-function chip(label: Bind<string>, tip: string, onTap: () => void, active: () => boolean = () => false): View {
+function chip(label: Bind<string>, tip: Bind<string>, onTap: () => void, active: () => boolean = () => false): View {
   return Text(label)
     .font(10)
     .monospaced()
@@ -358,29 +358,26 @@ function chip(label: Bind<string>, tip: string, onTap: () => void, active: () =>
     .onTap(onTap);
 }
 
-function zoomBar(): View {
-  return HStack({ spacing: 4 }, [
-    chip('−', 'Zoom out', () => zoom(1)),
-    Text(() => spanLabel(total())).font(10).monospaced().color('secondary').frame({ width: 34, alignment: 'center' }),
-    chip('+', 'Zoom in', () => zoom(-1)),
-    chip('fit', `Fit live jobs and those ended in the last ${D.recent} h`, () => setSpan(null), () => span() === null),
-    Spacer({ minLength: 4 }),
-  ]).frame({ width: TRACK });
-}
 
+/* The time axis, with zoom out (−) and in (+) at its two ends. Tick labels that would run into
+   them are left out. */
+const ZOOM_W = 18;
 function axis(): View {
   return ZStack({ alignment: 'topLeading' }, [
-    Rectangle().fill('clear').frame({ width: TRACK, height: 12 }),
+    Rectangle().fill('clear').frame({ width: TRACK, height: 15 }),
     ...Array.from({ length: MAX_TICKS }, (_, i) => {
-      const label = () => (i < ticks().length ? tickLabel(ticks()[i]!) : '');
-      const w = () => label().length * 6;
-      return Text(label)
+      const w = () => (i < ticks().length ? tickLabel(ticks()[i]!).length * 6 : 0);
+      const x = () => (i < ticks().length ? clamp(tickX(ticks()[i]!) - w() / 2, 0, TRACK - w()) : 0);
+      const hidden = () => i >= ticks().length || x() < ZOOM_W + 3 || x() + w() > TRACK - ZOOM_W - 3;
+      return Text(() => (hidden() ? '' : tickLabel(ticks()[i]!)))
         .font(9)
         .monospaced()
         .color(() => (ticks()[i] === 0 ? 'secondary' : 'tertiary'))
-        .frame(() => ({ width: w(), height: 12 }))
-        .marginLeading(() => (i < ticks().length ? clamp(tickX(ticks()[i]!) - w() / 2, 0, TRACK - w()) : 0));
+        .frame(() => ({ width: w(), height: 15 }))
+        .marginLeading(x);
     }),
+    chip('−', () => `Zoom out (${spanLabel(total())} across)`, () => zoom(1)),
+    chip('+', () => `Zoom in (${spanLabel(total())} across)`, () => zoom(-1)).marginLeading(TRACK - ZOOM_W),
   ]);
 }
 
@@ -500,7 +497,6 @@ sidebar(() => {
     ]).frame({ width: TRACK }),
     legend(),
     Divider(),
-    zoomBar(),
     axis(),
     Text(() => (shownJobs().length ? '' : openBars().length ? 'No jobs in this range: zoom out.' : 'No jobs from open threads.'))
       .font(11).color('secondary').frame(() => ({ height: shownJobs().length ? 0 : 16 })),
