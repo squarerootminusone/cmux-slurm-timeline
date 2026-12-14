@@ -1,10 +1,6 @@
 # see-slurm-cmux
 
-Slurm jobs panel for the cmux sidebar.
-
-```
-scripts/install.sh
-```
+See what slurm jobs your cmux is currently running.
 
 ## How it knows what you're running
 
