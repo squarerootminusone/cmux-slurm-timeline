@@ -472,7 +472,7 @@ function noticeText(n: PanelNotice): string {
 sidebar(() => {
   const head = [
     HStack({ spacing: 6 }, [
-      Text('Jobs').font(13).weight('semibold'),
+      Text('Slurm').font(13).weight('semibold'),
       Spacer({ minLength: 4 }),
       Text(() => countLine(shownJobs())).font(10).monospaced().color('secondary').lineLimit(1).fixedSize(),
     ]).frame({ width: TRACK }),
