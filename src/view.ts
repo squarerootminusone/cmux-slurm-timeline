@@ -371,11 +371,19 @@ function axis(): View {
 
 /* Node-hours per cluster your open threads used: every allocation of yours there (not only those
    a thread submitted) over the last day, week and month, counted live so running jobs tick up. */
-const legendClusters = computed(() => [...new Set(openBars().map((b) => b.cluster))].sort());
+/* One table, two rows per cluster. Top: debug and normal, each your use against your per-user cap
+   ("X/Y", coloured by how full) and the wait a one-node job would have had at the last probe.
+   Below: node-hours of every allocation of yours there over the last day, week and month, counted
+   live so running jobs tick up. Clusters: those your open threads use, and those that answered a
+   queue probe. */
+const queueOf = (c: string) => D.queues?.[c];
+const legendClusters = computed(() => [...new Set([...openBars().map((b) => b.cluster), ...Object.keys(D.queues ?? {})])].filter((c) => c !== "unknown").sort());
 const familyOf: Record<string, string> = {};
 for (const g of D.groups) familyOf[g.cluster] ??= g.family;
 const PERIODS = [['24 h', 24], ['7 d', 168], ['30 d', USAGE_DAYS * 24]] as const;
 const COL_W = 44;
+const LANE_W = (COL_W * PERIODS.length) / 2;
+const LANES = ['debug', 'normal'] as const;
 const nameW = computed(() => Math.max(44, ...legendClusters().map((c) => Math.ceil(c.length * 6.4) + 6)));
 
 function hoursText(c: string, hours: number): string {
@@ -385,90 +393,68 @@ function hoursText(c: string, hours: number): string {
   return v === 0 ? '0' : v < 10 ? v.toFixed(1) : String(Math.round(v));
 }
 
-function usageRow(name: View, cells: ((p: (typeof PERIODS)[number]) => View)): View {
-  return HStack({ spacing: 0 }, [
-    HStack({ spacing: 0 }, [name, Spacer({ minLength: 0 })]).frame(() => ({ width: nameW() })),
-    ...PERIODS.map((p) => HStack({ spacing: 0 }, [Spacer({ minLength: 0 }), cells(p)]).frame({ width: COL_W })),
-    Spacer({ minLength: 0 }),
-  ]).frame({ width: TRACK, alignment: 'leading' });
-}
-
-function legend(): View {
-  return VStack({ spacing: 3, alignment: 'leading' }, [
-    usageRow(
-      Text('node-h').font(9).monospaced().color('tertiary').lineLimit(1).fixedSize(),
-      (p) => Text(p[0]).font(9).monospaced().color('tertiary').lineLimit(1).fixedSize()
-    ),
-    ForEach({ items: legendClusters, key: (c) => c }, (c) =>
-      usageRow(
-        Text(c).font(10).weight('semibold').color(() => familyOf[c()] ?? 'secondary').lineLimit(1).fixedSize(),
-        (p) => Text(() => hoursText(c(), p[1])).font(10).monospaced().color('secondary').lineLimit(1).fixedSize()
-      ).help(() => `${c()}: node-hours of all your jobs there, running ones up to now. A job on part of a node counts its share: the larger of its CPU and GPU share.`)),
-  ]);
-}
-
-/* Queues: per cluster and lane, the wait a one-node job would have had at the last probe, then
-   your running jobs (or GPUs/nodes, whatever the cap counts) against your per-user cap. */
-const queueClusters = Object.keys(D.queues ?? {});
-const LANE_ORDER = ['debug', 'normal'];
-const laneLabels = [...new Set(queueClusters.flatMap((c) => D.queues[c]!.lanes.map((l) => l.label)))]
-  .sort((a, b) => ((LANE_ORDER.indexOf(a) + 1 || 99) - (LANE_ORDER.indexOf(b) + 1 || 99)) || a.localeCompare(b))
-  .slice(0, 3);
-const Q_COL_W = 64;
-const qNameW = Math.max(44, ...queueClusters.map((c) => Math.ceil(c.length * 6.4) + 6));
-
 function waitText(l: QueueLane, at: number): string {
   if (l.start === null) return '?';
   const s = l.start - at;
   return s < 60 ? 'now' : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${+(s / 3600).toFixed(s < 36000 ? 1 : 0)}h` : `${Math.round(s / 86400)}d`;
 }
 const UNIT = { jobs: '', gpus: 'g', nodes: 'n' } as const;
-function laneCell(l: QueueLane | undefined, at: number): string {
-  if (!l) return '';
-  return `${waitText(l, at)} ${l.held}${l.cap === null ? '' : '/' + l.cap + UNIT[l.unit]}`;
+const occText = (l: QueueLane) => `${l.held}/${l.cap === null ? '–' : l.cap + UNIT[l.unit]}`;
+/* Free: green; partly used: orange; at the cap: red; no per-user cap: plain. Grey once stale. */
+function occColor(l: QueueLane, stale: boolean): string {
+  if (stale) return 'tertiary';
+  if (l.cap === null || l.cap === 0) return 'secondary';
+  return l.held >= l.cap ? 'red' : l.held > 0 ? 'orange' : 'green';
 }
-function laneTip(c: string, l: QueueLane | undefined, at: number): string {
-  if (!l) return `${c}: no such lane`;
+function laneTip(c: string, label: string, l: QueueLane | undefined, at: number): string {
+  if (!l) return `${c} ${label}: none found`;
   const unit = l.unit === 'jobs' ? 'running jobs' : l.unit === 'gpus' ? 'GPUs held' : 'nodes held';
   return [
-    `${c} ${l.label} (${l.where})`,
-    l.start === null ? `wait: no estimate (${l.err})` : `wait for a 1-node job: ${waitText(l, at)} (sbatch --test-only)`,
+    `${c} ${label} (${l.where})`,
     l.cap === null ? `${l.running} running, no per-user cap` : `${l.held}/${l.cap} ${unit} (per-user cap)` + (l.held >= l.cap ? ': at the cap, a new job waits for yours' : ''),
+    l.start === null ? `wait: no estimate (${l.err})` : `wait for a 1-node job: ${waitText(l, at)} (sbatch --test-only)`,
     `${l.pending} waiting` + (l.submitCap === null ? '' : `, ${l.running + l.pending}/${l.submitCap} submitted`),
     `as of ${ago(minute() - at)} ago`,
   ].join(' · ');
 }
 
-function queueRow(name: View, cells: (label: string) => View): View {
-  return HStack({ spacing: 0 }, [
-    HStack({ spacing: 0 }, [name, Spacer({ minLength: 0 })]).frame({ width: qNameW }),
-    ...laneLabels.map((lb) => HStack({ spacing: 0 }, [Spacer({ minLength: 0 }), cells(lb)]).frame({ width: Q_COL_W })),
-    Spacer({ minLength: 0 }),
-  ]).frame({ width: TRACK, alignment: 'leading' });
+const nameCell = (name: View) => HStack({ spacing: 0 }, [name, Spacer({ minLength: 0 })]).frame(() => ({ width: nameW() }));
+const right = (w: number, kids: View[]) => HStack({ spacing: 0 }, [Spacer({ minLength: 0 }), ...kids]).frame({ width: w });
+const tableRow = (kids: View[]) => HStack({ spacing: 0 }, [...kids, Spacer({ minLength: 0 })]).frame({ width: TRACK, alignment: 'leading' });
+
+function queueCell(c: () => string, label: (typeof LANES)[number]): View {
+  const q = () => queueOf(c());
+  const lane = () => q()?.lanes.find((x) => x.label === label);
+  const stale = () => !q() || minute() - q()!.okAt > 3600;
+  return right(LANE_W, [
+    Text(() => (lane() ? occText(lane()!) : '–')).font(10).monospaced().weight('semibold')
+      .color(() => (lane() ? occColor(lane()!, stale()) : 'tertiary')).lineLimit(1).fixedSize(),
+    Text(() => (lane() ? ' ' + waitText(lane()!, q()!.okAt) : '')).font(10).monospaced()
+      .color(() => (stale() ? 'tertiary' : 'secondary')).lineLimit(1).fixedSize(),
+  ]).help(() => laneTip(c(), label, lane(), q()?.okAt ?? 0));
 }
 
-function queues(): View {
-  if (!queueClusters.length || !laneLabels.length) return Rectangle().fill('clear').frame({ width: 0, height: 0 });
+function legend(): View {
   return VStack({ spacing: 3, alignment: 'leading' }, [
-    queueRow(
-      Text('wait run').font(9).monospaced().color('tertiary').lineLimit(1).fixedSize(),
-      (lb) => Text(lb).font(9).monospaced().color('tertiary').lineLimit(1).fixedSize()
-    ),
-    ...queueClusters.map((c) => {
-      const q = D.queues[c]!;
-      // An old answer (cluster unreachable since) is dimmed.
-      const stale = () => minute() - q.okAt > 3600;
-      return queueRow(
-        Text(c).font(10).weight('semibold').color(() => (stale() ? 'tertiary' : familyOf[c] ?? 'secondary')).lineLimit(1).fixedSize(),
-        (lb) => {
-          const l = q.lanes.find((x) => x.label === lb);
-          const full = l && l.cap !== null && l.held >= l.cap;
-          return Text(() => laneCell(l, q.okAt)).font(10).monospaced()
-            .color(() => (stale() ? 'tertiary' : full ? 'orange' : 'secondary')).lineLimit(1).fixedSize()
-            .help(() => laneTip(c, l, q.okAt));
-        }
-      );
-    }),
+    tableRow([
+      nameCell(Text('').font(9)),
+      ...LANES.map((l) => right(LANE_W, [Text(l).font(9).monospaced().color('tertiary').lineLimit(1).fixedSize()])),
+    ]),
+    tableRow([
+      nameCell(Text('node-h').font(9).monospaced().color('tertiary').lineLimit(1).fixedSize()),
+      ...PERIODS.map((p) => right(COL_W, [Text(p[0]).font(9).monospaced().color('tertiary').lineLimit(1).fixedSize()])),
+    ]),
+    ForEach({ items: legendClusters, key: (c) => c }, (c) =>
+      VStack({ spacing: 1, alignment: 'leading' }, [
+        tableRow([
+          nameCell(Text(c).font(10).weight('semibold').color(() => familyOf[c()] ?? 'secondary').lineLimit(1).fixedSize()),
+          ...LANES.map((l) => queueCell(c, l)),
+        ]),
+        tableRow([
+          nameCell(Text('').font(10)),
+          ...PERIODS.map((p) => right(COL_W, [Text(() => hoursText(c(), p[1])).font(10).monospaced().color('secondary').lineLimit(1).fixedSize()])),
+        ]).help(() => `${c()}: node-hours of all your jobs there, running ones up to now. A job on part of a node counts its share: the larger of its CPU and GPU share.`),
+      ])),
   ]);
 }
 
@@ -494,7 +480,6 @@ sidebar(() => {
     zoomBar(),
     axis(),
     legend(),
-    queues(),
     Text(() => (shownJobs().length ? '' : openBars().length ? 'No jobs in this range: zoom out.' : 'No jobs from open threads.'))
       .font(11).color('secondary').frame(() => ({ height: shownJobs().length ? 0 : 16 })),
     Divider(),
