@@ -15,6 +15,8 @@ export interface ClusterRule {
   certFile?: string;
   /** Queue lanes to show, replacing the detected lane of the same label ([] args drops it). */
   lanes?: LaneRule[];
+  /** false: never probe its queues (no row unless a thread has jobs there). */
+  queues?: boolean;
 }
 
 export interface Config {

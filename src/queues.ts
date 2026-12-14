@@ -53,6 +53,8 @@ export const INFO_QUERY = [
   'sacct -X -n -P -u "$USER" -s R --format=JobIDRaw,AllocTRES 2>/dev/null',
   `echo ${SPLIT}`,
   `sinfo -h -o '%P|%G' 2>/dev/null`,
+  `echo ${SPLIT}`,
+  'sacctmgr -n -P show user "$USER" format=DefaultAccount 2>/dev/null',
 ].join('; ');
 
 interface Partition { name: string; isDefault: boolean; up: boolean; qos: string | null; gpus: boolean }
@@ -65,7 +67,9 @@ export interface ClusterInfo {
   /** QOS names your associations allow, and the default QOS. */
   allowed: Set<string>;
   defaultQos: string;
-  /** Your first non-root account: some clusters refuse any job without -A. */
+  /** Default QOS per account: an association's own, which may differ from the first one's. */
+  defaultQosOf: Map<string, string>;
+  /** Your default account, else the first non-root one: some clusters refuse any job without -A. */
   account: string | null;
   jobs: MyJob[];
 }
@@ -77,7 +81,7 @@ const tres = (s: string, key: RegExp): number | null => {
 };
 
 export function parseInfo(out: string): ClusterInfo {
-  const [parts = '', qosText = '', assoc = '', queue = '', running = '', sinfo = ''] = out.split(SPLIT);
+  const [parts = '', qosText = '', assoc = '', queue = '', running = '', sinfo = '', defAcct = ''] = out.split(SPLIT);
   const gpuParts = new Set<string>();
   for (const line of sinfo.split('\n')) {
     const [p, g = ''] = line.trim().split('|');
@@ -109,10 +113,13 @@ export function parseInfo(out: string): ClusterInfo {
   }
   const allowed = new Set<string>();
   let defaultQos = '';
-  let account: string | null = null;
+  const def0 = defAcct.trim().split('\n')[0]?.trim();
+  let account: string | null = def0 && def0 !== 'root' ? def0 : null;
+  const defaultQosOf = new Map<string, string>();
   for (const line of assoc.split('\n')) {
     const [, list = '', def = '', acct = ''] = line.trim().split('|');
     if (acct && acct !== 'root' && !account) account = acct;
+    if (acct && def && !defaultQosOf.has(acct)) defaultQosOf.set(acct, def);
     for (const q of list.split(',')) if (q) allowed.add(q);
     if (def && !defaultQos) defaultQos = def;
   }
@@ -127,7 +134,7 @@ export function parseInfo(out: string): ClusterInfo {
     if (!id || !state) continue;
     jobs.push({ id, partitions: p.split(','), qos: q, state, nodes: num(nodes) ?? 1, gpus: gpusOf.get(id) ?? 0 });
   }
-  return { partitions, qos, allowed, defaultQos: defaultQos || [...allowed][0] || 'normal', account, jobs };
+  return { partitions, qos, allowed, defaultQos: (account && defaultQosOf.get(account)) || defaultQos || [...allowed][0] || 'normal', defaultQosOf, account, jobs };
 }
 
 /* `-p x`, `--partition=x`, `-q x`, `--qos x`. */
@@ -153,7 +160,8 @@ export function lanesFor(info: ClusterInfo, overrides: LaneRule[] = []): LaneRul
     if (i >= 0) lanes.splice(i, 1);
     if (o.args.length) lanes.splice(i >= 0 ? i : lanes.length, 0, o);
   }
-  return lanes;
+  // A lane that names no partition needs a default one to land in.
+  return lanes.filter((l) => def || optionOf(l.args, '-p', '--partition') !== null);
 }
 
 /* The command that asks for each lane's start estimate, one test job each. */
@@ -165,8 +173,10 @@ export function testQuery(info: ClusterInfo, lanes: LaneRule[]): string {
     const askedGpus = l.args.some((a) => /^--(gres|gpus)/.test(a) || a === '-G');
     const gpu = !askedGpus && info.partitions.find((x) => x.name === p)?.gpus ? ['--gres=gpu:1'] : [];
     const acct = info.account && optionOf(l.args, '-A', '--account') === null ? ['-A', info.account] : [];
-    const argv = ['sbatch', '--test-only', '-N', '1', '-J', 'cmux-jobs-probe', ...acct, ...gpu, ...l.args, '--wrap=true'];
-    parts.push(`${argv.map(shq).join(' ')} 2>&1 | tail -n 3`, `echo ${TEST_SPLIT}`);
+    // No -N 1: one task takes one node anyway, and some clusters refuse -N without a default partition.
+    const argv = ['sbatch', '--test-only', '-J', 'cmux-jobs-probe', ...acct, ...gpu, ...l.args, '--wrap=true'];
+    // Not just the tail: some sites print a cost table around the start estimate.
+    parts.push(`${argv.map(shq).join(' ')} 2>&1 | head -n 40`, `echo ${TEST_SPLIT}`);
   }
   return parts.join('; ');
 }
@@ -195,21 +205,25 @@ export function laneUse(info: ClusterInfo, lane: LaneRule): Omit<QueueLane, 'sta
   const where = [pName, jobQos ?? part?.qos].filter(Boolean).join(' · ');
   const scopes: [string, (j: MyJob) => boolean][] = [];
   if (part?.qos) scopes.push([part.qos, (j) => j.partitions.includes(pName)]);
-  const q = jobQos ?? info.defaultQos;
+  const acct = optionOf(lane.args, '-A', '--account') ?? info.account;
+  const q = jobQos ?? (acct && info.defaultQosOf.get(acct)) ?? info.defaultQos;
   scopes.push([q, (j) => j.qos === q]);
+  // Every QOS that applies is enforced; show the tightest: most used first, then a job cap.
+  type Use = Omit<QueueLane, 'start' | 'err' | 'label'>;
+  const uses: Use[] = [];
   for (const [name, inScope] of scopes) {
     const c = info.qos.get(name);
-    if (!c || (c.maxJobs === null && c.gpus === null && c.nodes === null && c.maxSubmit === null)) continue;
+    if (!c) continue;
     const mine = info.jobs.filter(inScope);
     const live = mine.filter((j) => j.state === 'RUNNING');
-    const running = live.length;
-    const pending = mine.length - running;
-    const base = { where, running, pending, submitCap: c.maxSubmit };
-    if (c.maxJobs !== null) return { ...base, unit: 'jobs', held: running, cap: c.maxJobs };
-    if (c.gpus !== null) return { ...base, unit: 'gpus', held: live.reduce((s, j) => s + j.gpus, 0), cap: c.gpus };
-    if (c.nodes !== null) return { ...base, unit: 'nodes', held: live.reduce((s, j) => s + j.nodes, 0), cap: c.nodes };
-    return { ...base, unit: 'jobs', held: running, cap: null };
+    const base = { where, running: live.length, pending: mine.length - live.length, submitCap: c.maxSubmit };
+    if (c.maxJobs !== null) uses.push({ ...base, unit: 'jobs', held: live.length, cap: c.maxJobs });
+    if (c.gpus !== null) uses.push({ ...base, unit: 'gpus', held: live.reduce((s, j) => s + j.gpus, 0), cap: c.gpus });
+    if (c.nodes !== null) uses.push({ ...base, unit: 'nodes', held: live.reduce((s, j) => s + j.nodes, 0), cap: c.nodes });
   }
+  const fill = (u: Use) => (u.cap ? u.held / u.cap : 1);
+  uses.sort((x, y) => fill(y) - fill(x) || (x.unit === 'jobs' ? 0 : 1) - (y.unit === 'jobs' ? 0 : 1) || x.cap! - y.cap!);
+  if (uses[0]) return { ...uses[0], submitCap: uses.map((u) => u.submitCap).find((n) => n !== null) ?? null };
   const mine = info.jobs.filter((j) => j.partitions.includes(pName) && (!jobQos || j.qos === jobQos));
   const running = mine.filter((j) => j.state === 'RUNNING').length;
   return { where, unit: 'jobs', held: running, cap: null, running, pending: mine.length - running, submitCap: null };

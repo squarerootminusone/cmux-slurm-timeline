@@ -278,8 +278,10 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
     threads,
     groups: [...groups.values()].sort((a, b) => a.cluster.localeCompare(b.cluster) || a.key.localeCompare(b.key)),
     usage: Object.fromEntries([...new Set(allBars.map((b) => b.cluster))].sort().map((c) => [c, inp.polls[c]?.usage ?? []])),
+    // Clusters that answered once, and those a thread uses (to say they cannot be reached).
     queues: Object.fromEntries(Object.entries(inp.queues ?? {}).sort(([a], [b]) => a.localeCompare(b))
-      .flatMap(([c, q]) => (q.okAt && q.lanes.length ? [[c, { okAt: q.okAt, lanes: q.lanes }]] : []))),
+      .flatMap(([c, q]) => ((q.okAt && q.lanes.length) || (q.error && allBars.some((b) => b.cluster === c))
+        ? [[c, { okAt: q.okAt, error: q.error, lanes: q.lanes }]] : []))),
     notices: inp.notices,
     colors,
   };

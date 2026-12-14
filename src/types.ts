@@ -87,7 +87,7 @@ export interface PanelData {
   /** Per cluster shown: allocations of the last 30 days, for node-hours (summed live by the panel). */
   usage: Record<string, UsageSpan[]>;
   /** Per cluster that ever answered: queue lanes as of `at` (`okAt` = last good answer). */
-  queues: Record<string, { okAt: number; lanes: QueueLane[] }>;
+  queues: Record<string, { okAt: number | null; error: string | null; lanes: QueueLane[] }>;
   /** Hours across the panel when it opens (two thirds of it in the past). */
   span: number;
   /** The most "fit" may show, in hours before and after now. */

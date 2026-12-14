@@ -462,7 +462,27 @@ test('queues: debug and default-partition lanes, caps from the partition QOS, ac
   assert.deepEqual([kuma.unit, kuma.held, kuma.cap], ['gpus', 2, 8]);
   assert.deepEqual(lanesFor(info, [{ label: 'debug', args: [] }, { label: 'gpu', args: ['-p', 'low'] }]).map((l) => l.label), ['normal', 'gpu']);
   const q = testQuery(info, lanes);
-  assert.match(q, /'sbatch' '--test-only' '-N' '1' '-J' 'cmux-jobs-probe' '-A' 'proj1' '--gres=gpu:1' '-p' 'debug' '--wrap=true'/);
+  assert.match(q, /'sbatch' '--test-only' '-J' 'cmux-jobs-probe' '-A' 'proj1' '--gres=gpu:1' '-p' 'debug' '--wrap=true'/);
+});
+
+test('queues: the tightest of the partition and job QOS caps; no lane without a partition to land in', () => {
+  const info = parseInfo([
+    'PartitionName=gpu Default=NO QoS=part_gpu State=UP',
+    'normal|||\ndebug|1|5|\npart_gpu|||gres/gpu=400',
+    '|disable|disable|course\n|debug,normal|normal|lab',
+    '7|gpu|debug|RUNNING|1',
+    '7|cpu=8,gres/gpu=1,node=1',
+    'gpu|gpu:8',
+    'lab',
+  ].join(`\n${Q}\n`));
+  assert.equal(info.account, 'lab');
+  assert.deepEqual(lanesFor(info), [], 'a debug QOS alone needs a default partition');
+  const debug = laneUse(info, { label: 'debug', args: ['-p', 'gpu', '-q', 'debug'] });
+  assert.deepEqual([debug.unit, debug.held, debug.cap, debug.submitCap], ['jobs', 1, 1, 5]);
+  assert.equal(info.defaultQos, 'normal', "the default account's QOS, not the first association's");
+  const normal = laneUse(info, { label: 'normal', args: ['-p', 'gpu'] });
+  assert.deepEqual([normal.unit, normal.held, normal.cap], ['gpus', 1, 400]);
+  assert.equal(parseTest('sbatch: [ESTIMATION] cost CHF 0.00\nsbatch: │ account │\nsbatch: Job 1 to start at 1797265461 using 1 processors').start, 1797265461);
 });
 
 test('queues: test-only start estimates and submit-filter refusals', () => {

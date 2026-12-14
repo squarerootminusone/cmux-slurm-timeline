@@ -155,8 +155,8 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
 
   // Queues: every cluster with a way in, polled jobs or not, every queueSeconds.
   const probes = new Map<string, string[]>();
-  for (const rule of cfg.clusters) if (rule.exec?.length) probes.set(rule.name, rule.exec.map(expandHome));
-  for (const [cluster, w] of wanted) if (!probes.has(cluster)) {
+  for (const rule of cfg.clusters) if (rule.exec?.length && rule.queues !== false) probes.set(rule.name, rule.exec.map(expandHome));
+  for (const [cluster, w] of wanted) if (!probes.has(cluster) && cfg.clusters.find((c) => c.name === cluster)?.queues !== false) {
     const exec = execFor(cfg, cluster, w.subs);
     if (exec) probes.set(cluster, exec);
   }
@@ -304,7 +304,7 @@ async function main(): Promise<void> {
     const jobs = jobStates(data);
     const notices = JSON.stringify([
       data.notices.map((n) => [n.cluster, n.text, n.level]),
-      Object.entries(data.queues).map(([c, q]) => [c, q.lanes.map((l) => [l.label, l.held, l.cap])]),
+      Object.entries(data.queues).map(([c, q]) => [c, !!q.error, q.lanes.map((l) => [l.label, l.held, l.cap])]),
     ]);
     const viewHash = simpleHash(view);
     // --now: write at once, no waiting for a pause in input (after a change to the panel).

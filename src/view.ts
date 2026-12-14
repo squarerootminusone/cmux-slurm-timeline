@@ -247,6 +247,7 @@ function bar(j: PanelBar, geo: () => Geo, thread: () => PanelThread): View[] {
   // The name, shown while the bar is hovered when its own label is missing or cut short. It hangs
   // out of the bar's frame, so only the bar itself tracks the hover.
   const name = (j.state === 'failed' ? '✕ ' : '') + j.name;
+  const nameW = Math.ceil(name.length * CHAR_W) + 10;
   const cut = () => !geo().labelW || geo().labelW < Math.ceil(geo().label.length * CHAR_W) + 2 || geo().label !== name;
   const shape = at(() => geo().x0, laneY(j.lane) + (ROW_H - BAR_H) / 2,
     ZStack({ alignment: 'topLeading' }, [
@@ -260,13 +261,14 @@ function bar(j: PanelBar, geo: () => Geo, thread: () => PanelThread): View[] {
         .font(10)
         .color('white')
         .lineLimit(1)
-        .fixedSize()
         .paddingHorizontal(4)
         .background(() => (cut() ? '#1f1f1fee' : 'clear'))
         .cornerRadius(3)
+        .frame(() => ({ width: cut() ? nameW : 0, height: Math.min(barH, BAR_H), alignment: 'leading' }))
         .showOnHover(),
     ])
-      .frame(() => ({ width: geo().w, height: barH }))
+      // As wide as the name when it shows, so nothing overflows and gets centred off the bar.
+      .frame(() => ({ width: cut() ? Math.max(geo().w, nameW) : geo().w, height: barH, alignment: 'topLeading' }))
       .hoverBackground('#00000001')
       .help(hover)
       .cursor('pointer')
@@ -428,7 +430,7 @@ function occColor(l: QueueLane, stale: boolean): string {
   return hsl(120 * (1 - clamp(l.held / l.cap, 0, 1)), 0.75, 0.55);
 }
 function laneTip(c: string, label: string, l: QueueLane | undefined, at: number): string {
-  if (!l) return `${c} ${label}: none found`;
+  if (!l || !at) return `${c} ${label}: none found`;
   const unit = l.unit === 'jobs' ? 'running jobs' : l.unit === 'gpus' ? 'GPUs held' : 'nodes held';
   return [
     `${c} ${label} (${l.where})`,
@@ -452,11 +454,23 @@ const gap = () => Rectangle().fill('clear').frame({ width: GAP_W, height: 1 });
 function queueCell(c: () => string, label: (typeof LANES)[number]): View {
   const q = () => queueOf(c());
   const lane = () => q()?.lanes.find((x) => x.label === label);
-  const stale = () => !q() || minute() - q()!.okAt > 3600;
+  const at = () => q()?.okAt ?? 0;
+  const stale = () => !q()?.okAt || minute() - at() > 3600;
   return left(LANE_W, [
     mono(() => (lane() ? occText(lane()!) : '–')).weight('semibold').color(() => (lane() ? occColor(lane()!, stale()) : 'tertiary')),
-    mono(() => (lane() ? '  ' + waitText(lane()!, q()!.okAt) : '')).color(() => (stale() ? 'tertiary' : 'secondary')),
-  ]).help(() => laneTip(c(), label, lane(), q()?.okAt ?? 0));
+    mono(() => (lane() ? '  ' + waitText(lane()!, at()) : '')).color(() => (stale() ? 'tertiary' : 'secondary')),
+  ]).help(() => laneTip(c(), label, lane(), at()));
+}
+
+/* The last probe failed (VPN down, expired certificate): say so across both lanes. Queue data
+   only changes with a rewrite of the file, so a row builds one or the other. */
+function queueCells(c: () => string): View[] {
+  const q = queueOf(c());
+  if (!q?.error) return LANES.map((l) => queueCell(c, l));
+  return [
+    left(LANE_W * 2, [mono("can't connect", 9).color('tertiary')])
+      .help(`${c()}: ${q.error}` + (q.okAt ? ` (last answer ${ago(minute() - q.okAt)} ago)` : '')),
+  ];
 }
 
 function legend(): View {
@@ -472,7 +486,7 @@ function legend(): View {
         nameCell(Text(c).font(10).weight('semibold').color(() => familyOf[c()] ?? 'secondary').lineLimit(1).fixedSize()),
         ...PERIODS.map((p) => right(COL_W, [mono(() => hoursText(c(), p[1])).color('secondary')])),
         gap(),
-        ...LANES.map((l) => queueCell(c, l)),
+        ...queueCells(c),
       ]).help(() => `${c()}: node-hours of all your jobs there, running ones up to now. A job on part of a node counts its share: the larger of its CPU and GPU share.`)),
   ]);
 }
