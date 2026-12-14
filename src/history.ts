@@ -53,4 +53,4 @@ export function toCsv(recs: Iterable<HistoryRecord>): string {
   return rows.join('\n') + '\n';
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) process.stdout.write(toCsv(readHistory()));
+if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) process.stdout.write(toCsv(readHistory()));

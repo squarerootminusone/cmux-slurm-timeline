@@ -67,11 +67,21 @@ export const FAMILIES = [
 const STEP = 1800;
 const stepped = (t: number) => Math.floor(t / STEP) * STEP;
 
-/* Which cluster a submission went to: the command first, then the ssh host it used. */
+/* Which cluster a submission went to: the command that ran sbatch first, then the ssh host it
+   used, then the wrapper script it went through (where its own ssh lines go, else named after its
+   file, as a host would be), and only then the rest of the command, which may name another
+   cluster it merely copies to. A record from before `via` was kept reads the command first. */
 export function clusterOfSub(s: Submission, rules: ClusterRule[]): string {
+  const target = s.target ? classify(s.target, rules) : null;
+  if (target) return target;
   const host = s.ssh?.at(-1) ?? null;
-  return (s.target ? classify(s.target, rules) : null) ?? (host ? classify(host, rules) ?? host.replace(/^.*@/, '') : null)
-    ?? classify(s.cmd, rules) ?? 'unknown';
+  if (host) return classify(host, rules) ?? host.replace(/^.*@/, '');
+  if (s.wrapper) {
+    const named = s.wrapper.split('/').pop()!.replace(/\.sh$/, '');
+    if (s.via === undefined) return classify(s.cmd, rules) ?? named;
+    return (s.via ? classify(s.via, rules) : null) ?? named;
+  }
+  return classify(s.cmd, rules) ?? 'unknown';
 }
 
 export function clusterOfRun(r: CockpitRun, rules: ClusterRule[]): string | null {

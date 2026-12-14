@@ -32,6 +32,10 @@ interface State {
   writtenNotices: string;
   /** Per cluster: queue lanes (wait estimate, running vs cap). */
   queues: Record<string, ClusterQueues>;
+  /** After a re-read (STATE_VERSION bump): per transcript, the submissions no cluster had rejected
+      as unknown, merged back in once that transcript is read again. A re-read cannot find some
+      of them (ids read from a background task's output file, deleted since). */
+  carried?: Record<string, Submission[]>;
   /** When the panel became due for a write that is waiting for a pause in input. */
   dueSince: number | null;
 }
@@ -39,7 +43,7 @@ interface State {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VIEW = path.join(HERE, '..', 'dist', 'view.js');
 
-const STATE_VERSION = 12;
+const STATE_VERSION = 14;
 
 function loadState(): State {
   const fresh: State = {
@@ -50,7 +54,12 @@ function loadState(): State {
     const s = { ...fresh, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) } as State;
     // Re-read transcripts and re-ask clusters (for fields older polls did not fetch); colours stay.
     // Adopted follow-ups stay: once they start, squeue no longer shows what they waited on.
-    if (s.version !== STATE_VERSION) Object.assign(s, { version: STATE_VERSION, transcripts: {}, polls: {} });
+    if (s.version !== STATE_VERSION) {
+      // Everything no cluster has rejected as unknown (a misread number, another cluster's id).
+      const rejected = new Set(Object.values(s.polls ?? {}).flatMap((p) => Object.keys(p.missing ?? {})));
+      s.carried = Object.fromEntries(Object.entries(s.transcripts ?? {}).map(([f, t]) => [f, (t.subs ?? []).filter((x) => !rejected.has(x.jobId))]));
+      Object.assign(s, { version: STATE_VERSION, transcripts: {}, polls: {} });
+    }
     return s;
   } catch {
     return fresh;
@@ -109,7 +118,18 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
   // Transcripts: read only what was appended; forget files no open thread uses.
   const live = new Set(open.flatMap((t) => t.transcripts));
   for (const f of Object.keys(state.transcripts)) if (!live.has(f)) delete state.transcripts[f];
-  for (const f of live) state.transcripts[f] = scanTranscript(f, state.transcripts[f]);
+  for (const f of live) {
+    const st = (state.transcripts[f] = scanTranscript(f, state.transcripts[f]));
+    const kept = state.carried?.[f];
+    if (kept) {
+      const have = new Set(st.subs.map((x) => x.jobId));
+      st.subs.push(...kept.filter((x) => !have.has(x.jobId)));
+      st.subs.sort((a, b) => a.at - b.at);
+      delete state.carried![f];
+    }
+  }
+  // Carried submissions of transcripts no longer open are dropped with them.
+  if (state.carried) for (const f of Object.keys(state.carried)) if (!live.has(f)) delete state.carried[f];
 
   const lookback = now - cfg.lookbackDays * 86400;
   const threads: ThreadInput[] = open.map((t) => ({
@@ -415,7 +435,7 @@ function simpleHash(s: string): string {
   return (h >>> 0).toString(16);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]))
+if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1]))
   main().catch((e) => {
     console.error(new Date().toISOString(), e instanceof Error ? e.stack : e);
     process.exit(1);

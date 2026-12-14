@@ -547,3 +547,23 @@ test('cockpit: a missing token is a notice, not a crash', async () => {
   const r = await fetchBoard({ url: 'https://cockpit.example', tokenFile: path.join(os.tmpdir(), 'no-such-token-file') });
   assert.ok('error' in r && /token/.test(r.error));
 });
+
+test('ssh options after the host, and combined flags, stay in the prefix with the host last', () => {
+  assert.deepEqual(
+    sshPrefix(`ssh alice@10.0.56.10 -i ~/.ssh/k -o HostKeyAlias=lyra.hpc.epfl.ch 'sbatch a.sbatch'`),
+    ['ssh', '-i', '~/.ssh/k', '-o', 'HostKeyAlias=lyra.hpc.epfl.ch', 'alice@10.0.56.10']
+  );
+  assert.deepEqual(sshPrefix(`ssh -qi ~/.ssh/k host 'sbatch a.sbatch'`), ['ssh', '-qi', '~/.ssh/k', 'host']);
+  assert.deepEqual(sshPrefix(`ssh host sbatch -p debug a.sbatch`), ['ssh', 'host']);
+});
+
+test('a wrapper is the script that ran sbatch, and names the cluster when nothing else does', () => {
+  const bodies: Record<string, string> = { '/u/bin/push.sh': 'rsync -e ssh . x:', '/u/bin/remote.sh': 'ssh box "$@"' };
+  const cmd = `/u/bin/push.sh && /u/bin/remote.sh 'cd x && sbatch a.slurm'`;
+  const wrapper = wrapperOf(sbatchTarget(cmd).target, (p) => bodies[p] ?? null);
+  assert.equal(wrapper, '/u/bin/remote.sh');
+  const sub = { jobId: '1', at: 0, cmd: `scp d.tar jed: && ${cmd}`, name: 'a', ssh: null, wrapper, via: 'ssh box "$@"', target: sbatchTarget(cmd).target };
+  assert.equal(clusterOfSub(sub, RULES), 'remote');
+  assert.equal(clusterOfSub({ ...sub, wrapper: '/t/cs.sh', via: 'exec ssh -i k me@clariden.alps.cscs.ch "$@"' }, RULES), 'CSCS', "the wrapper's ssh line names the cluster");
+  assert.equal(clusterOfSub({ ...sub, cmd: `/t/cs.sh 'sbatch a' # clariden`, wrapper: '/t/cs.sh', via: undefined }, RULES), 'CSCS', 'an old record reads the command first');
+});

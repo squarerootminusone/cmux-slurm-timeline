@@ -14,6 +14,8 @@ export interface Submission {
   ssh: string[] | null;
   /** A wrapper script that runs its argument remotely (e.g. cscs.sh), when one was used. */
   wrapper: string | null;
+  /** The wrapper's own ssh lines, which name the cluster it goes to (`… me@clariden.alps.cscs.ch`). */
+  via?: string | null;
   /** The words of the command that ran sbatch (`ssh … host`, a wrapper path), for cluster matching. */
   target: string;
 }
@@ -171,22 +173,28 @@ function substitute(words: string[]): string[] {
   return out;
 }
 
-/* The `ssh [opts] host` prefix of the first ssh at command position, or null. */
+/* An ssh option that takes the next word: `-i`, or a combined `-qi` whose last letter does. */
+const takesArg = (opt: string) => /^-[A-Za-z]+$/.test(opt) && SSH_ARG.has('-' + opt.at(-1));
+
+/* The `ssh [opts] host` prefix of the first ssh at command position, or null. Options after the
+   host (`ssh me@h -i k -o X=y 'cmd'`, which ssh accepts) are kept too, moved before it, so the
+   host is always the last word. */
 export function sshPrefix(cmd: string): string[] | null {
   const words = substitute(shellWords(cmd));
   for (let i = 0; i < words.length; i++) {
     if (words[i] !== 'ssh' || (i > 0 && !OPS.has(words[i - 1]!) && !/^[A-Za-z_]\w*=/.test(words[i - 1]!))) continue;
-    const prefix = ['ssh'];
-    let j = i + 1;
-    while (j < words.length && words[j]!.startsWith('-')) {
-      const opt = words[j]!;
-      prefix.push(opt);
-      if (SSH_ARG.has(opt) && j + 1 < words.length) prefix.push(words[++j]!);
-      j++;
+    const opts: string[] = [];
+    let host: string | null = null;
+    for (let j = i + 1; j < words.length && !OPS.has(words[j]!); j++) {
+      const w = words[j]!;
+      if (w.startsWith('-')) {
+        opts.push(w);
+        if (takesArg(w) && j + 1 < words.length) opts.push(words[++j]!);
+      } else if (host === null) host = w;
+      else break; // the remote command
     }
-    const host = words[j];
-    if (!host || OPS.has(host)) return null;
-    prefix.push(host);
+    if (!host) return null;
+    const prefix = ['ssh', ...opts, host];
     return prefix.some((w) => /[$`]/.test(w)) ? null : prefix;
   }
   return null;
@@ -289,12 +297,14 @@ function noteSubmission(command: string, output: string, at: number, st: Transcr
   const ids = jobIdsIn(command, output, failed);
   if (!ids.length) return;
   const { target, ssh } = sbatchTarget(command);
-  const wrapper = ssh ? null : wrapperOf(stripHeredocs(command));
+  // The script that ran the sbatch, not another one earlier in the command (a sync, a setup).
+  const wrapper = ssh ? null : wrapperOf(target);
+  const via = wrapper ? (readSmall(wrapper) ?? '').split('\n').filter((l) => /\bssh\b/.test(l)).join('\n').slice(0, 1000) : null;
   const name = jobNameOf(command);
   const cmd = stripHeredocs(command).slice(0, 600);
   for (const jobId of ids) {
     st.subs = st.subs.filter((s) => s.jobId !== jobId);
-    st.subs.push({ jobId, at, cmd, name, ssh, wrapper, target });
+    st.subs.push({ jobId, at, cmd, name, ssh, wrapper, via, target });
   }
   if (st.subs.length > MAX_SUBS) st.subs.splice(0, st.subs.length - MAX_SUBS);
 }
