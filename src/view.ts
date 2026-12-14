@@ -500,6 +500,5 @@ sidebar(() => {
       .frame({ width: TRACK, alignment: 'leading' }));
   return VStack({ spacing: 6, alignment: 'leading' }, [...head, threads, ...notices, Spacer()])
     .paddingHorizontal(10)
-    .paddingTop(8)
     .frame({ maxWidth: 'infinity', alignment: 'leading' });
 });
