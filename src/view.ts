@@ -380,7 +380,7 @@ const queueOf = (c: string) => D.queues?.[c];
 const legendClusters = computed(() => [...new Set([...openBars().map((b) => b.cluster), ...Object.keys(D.queues ?? {})])].filter((c) => c !== "unknown").sort());
 const familyOf: Record<string, string> = {};
 for (const g of D.groups) familyOf[g.cluster] ??= g.family;
-const PERIODS = [['24 h', 24], ['7 d', 168], ['30 d', USAGE_DAYS * 24]] as const;
+const PERIODS = [['24h', 24], ['7d', 168], [`${USAGE_DAYS}d`, USAGE_DAYS * 24]] as const;
 const COL_W = 32;
 const LANES = ['debug', 'normal'] as const;
 const nameW = computed(() => Math.max(40, ...legendClusters().map((c) => Math.ceil(c.length * 6.4) + 6)));
@@ -394,8 +394,8 @@ function hoursText(c: string, hours: number): string {
 
 function waitText(l: QueueLane, at: number): string {
   if (l.start === null) return '?';
-  const h = Math.max(0, l.start - at) / 3600;
-  return (h < 10 ? h.toFixed(1) : String(Math.round(h))) + 'h';
+  const m = Math.max(0, l.start - at) / 60;
+  return m < 59.5 ? `${Math.round(m)}m` : `${Math.round(m / 60)}h`;
 }
 const UNIT = { jobs: '', gpus: 'g', nodes: 'n' } as const;
 const occText = (l: QueueLane) => `${l.held}/${l.cap === null ? '-' : l.cap + UNIT[l.unit]}`;
