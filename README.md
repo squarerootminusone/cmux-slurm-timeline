@@ -4,8 +4,8 @@ See what slurm jobs your cmux is currently running.
 
 <table>
   <tr>
-    <td valign="middle"><img src="docs/panel.png" width="300"></td>
-    <td valign="middle"><img src="docs/panel-jobs.jpg" width="300"></td>
+    <td valign="middle"><img src="docs/panel.png" height="700"></td>
+    <td valign="middle"><img src="docs/panel-jobs.jpg" height="700"></td>
   </tr>
 </table>
 
