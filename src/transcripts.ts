@@ -260,10 +260,12 @@ export function sbatchTarget(cmd: string): { target: string; ssh: string[] | nul
   return { target: head.join(' '), ssh: null };
 }
 
-/* Job ids a tool result reports for a command that ran sbatch. */
-export function jobIdsIn(cmd: string, result: string): string[] {
+/* Job ids a tool result reports for a command that ran sbatch. When the command as a whole failed
+   (a `tail` or `grep` after the sbatch, a timeout), only sbatch's own "Submitted batch job N"
+   counts, not the looser bare-number reading of --parsable output. */
+export function jobIdsIn(cmd: string, result: string, failed = false): string[] {
   const ids = [...result.matchAll(/Submitted batch job (\d+)/g)].map((m) => m[1]!);
-  if (/sbatch\b[^\n]*--parsable/.test(cmd)) {
+  if (!failed && /sbatch\b[^\n]*--parsable/.test(cmd)) {
     // A bare id per line, as --parsable prints it.
     for (const m of result.matchAll(/^\s*(\d{3,})(?:;[\w.-]+)?\s*$/gm)) ids.push(m[1]!);
     // `s=$(sbatch --parsable …); echo "smoke=$s"` prints `smoke=3769562`. Only labels the command
@@ -283,8 +285,8 @@ export function jobNameOf(cmd: string): string {
   return script ? script[1]! : 'sbatch job';
 }
 
-function noteSubmission(command: string, output: string, at: number, st: TranscriptState): void {
-  const ids = jobIdsIn(command, output);
+function noteSubmission(command: string, output: string, at: number, st: TranscriptState, failed = false): void {
+  const ids = jobIdsIn(command, output, failed);
   if (!ids.length) return;
   const { target, ssh } = sbatchTarget(command);
   const wrapper = ssh ? null : wrapperOf(stripHeredocs(command));
@@ -314,11 +316,11 @@ function handleCodex(item: CodexItem, at: number, st: TranscriptState): void {
     if (item.server === 'cockpit' && item.tool) noteCockpit(item.tool, item.arguments ?? {}, at, st);
     return;
   }
-  if (item.type !== 'CommandExecution' || item.exit_code !== 0 || !Array.isArray(item.command)) return;
+  if (item.type !== 'CommandExecution' || !Array.isArray(item.command)) return;
   // `/bin/zsh -lc "<the command>"`
   const c = item.command;
   const command = /^-l?c$/.test(c.at(-2) ?? '') ? c.at(-1)! : c.join(' ');
-  if (runsSbatch(command)) noteSubmission(command, item.aggregated_output ?? '', at, st);
+  if (runsSbatch(command)) noteSubmission(command, item.aggregated_output ?? '', at, st, item.exit_code !== 0);
 }
 
 function handle(line: string, st: TranscriptState): void {
@@ -345,8 +347,11 @@ function handle(line: string, st: TranscriptState): void {
     } else if (b.type === 'tool_result' && b.tool_use_id && st.pending[b.tool_use_id]) {
       const p = st.pending[b.tool_use_id]!;
       delete st.pending[b.tool_use_id];
-      if (b.is_error) continue;
       const text = textOf(b.content);
+      if (b.is_error) {
+        noteSubmission(p.cmd, text, at, st, true);
+        continue;
+      }
       // "Command running in background with ID: …" or "Command was moved to the background (ID: …) …".
       const bg = /^Command (?:running in|was moved to the) background\b[^\n]*?Output is being written to: (\S+\.output)\b/.exec(text);
       if (bg) {

@@ -14,7 +14,7 @@ See what slurm jobs your cmux is currently running.
 - It lists your open cmux workspaces and reads their Claude Code and Codex transcripts.
 - Each `sbatch` in a transcript gives a job id (`Submitted batch job N`, a `--parsable` id) and a
   cluster: the ssh host or wrapper script that ran it, matched against `clusters` in
-  `~/.config/cmux-jobs/config.json`.
+  `~/.config/cmux-jobs/config.json`. Wrapper scripts are not run to poll unless `"trustWrappers": true`.
 - It asks each cluster about those ids over ssh with `sacct` and `squeue` (read-only). Jobs that
   wait on one of yours (`afterok:N`) join the same thread.
 - Node-hours come from all your jobs on the cluster (`sacct -u $USER`), not only the ones it found.

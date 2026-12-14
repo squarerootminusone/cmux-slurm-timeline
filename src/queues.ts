@@ -1,4 +1,5 @@
-import { run, withPooling } from './slurm.ts';
+import { run, USAGE_QUERY, USAGE_SPLIT, withPooling } from './slurm.ts';
+import { parseUsage, SIZES_SPLIT, type UsageSpan } from './usage.ts';
 
 /* Queues per cluster: how long a new job would wait now (`sbatch --test-only`, which submits
    nothing), and how many jobs you run there against your per-user cap. Two lanes by default:
@@ -35,6 +36,8 @@ export interface ClusterQueues {
   okAt: number | null;
   error: string | null;
   lanes: QueueLane[];
+  /** Your allocations for node-hours, as of okAt. */
+  usage?: UsageSpan[];
 }
 
 const SPLIT = '@@cmux-jobs-q@@';
@@ -61,6 +64,8 @@ export const INFO_QUERY = [
   `sinfo -h -o '%R|%F' 2>/dev/null`,
   `echo ${SPLIT}`,
   `squeue -h -t R,PD -o '%P|%T' 2>/dev/null | awk '{c[$0]++} END {for (k in c) print k "|" c[k]}'`,
+  `echo ${USAGE_SPLIT}`,
+  USAGE_QUERY,
 ].join('; ');
 
 interface Partition { name: string; isDefault: boolean; up: boolean; qos: string | null; gpus: boolean }
@@ -264,16 +269,22 @@ export function laneUse(info: ClusterInfo, lane: LaneRule): Omit<QueueLane, 'sta
 export async function pollQueues(
   exec: string[],
   overrides: LaneRule[] = []
-): Promise<{ lanes: QueueLane[]; load: Record<string, PartitionLoad> } | { error: string }> {
+): Promise<{ lanes: QueueLane[]; load: Record<string, PartitionLoad>; usage: UsageSpan[] | null; mine: Set<string> } | { error: string }> {
   const ssh = withPooling(exec);
   const r = await run([...ssh, INFO_QUERY]);
   if (!r.out.includes(SPLIT)) return { error: (r.err.trim().split('\n').pop() ?? 'no answer').slice(0, 160) };
-  const info = parseInfo(r.out);
+  const [infoText = '', usageText = ''] = r.out.split(USAGE_SPLIT);
+  const info = parseInfo(infoText);
+  // Only a whole answer: a cut-off one would count partial-node jobs as whole nodes.
+  const usage = r.ok && usageText.includes(SIZES_SPLIT) ? parseUsage(usageText) : null;
+  const mine = new Set(info.jobs.map((j) => j.id.split(/[_.+]/)[0]!));
   const lanes = lanesFor(info, overrides);
-  if (!lanes.length) return { lanes: [], load: info.load };
+  if (!lanes.length) return { lanes: [], load: info.load, usage, mine };
   const t = await run([...ssh, testQuery(info, lanes)]);
   const answers = t.out.split(TEST_SPLIT);
   return {
+    usage,
+    mine,
     load: info.load,
     lanes: lanes.map((l, i) => ({
       label: l.label,

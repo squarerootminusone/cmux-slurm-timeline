@@ -73,9 +73,15 @@ export async function fetchBoard(cfg: { url: string; tokenFile: string }): Promi
   try {
     cached = JSON.parse(fs.readFileSync(CACHE, 'utf8'));
   } catch {}
-  const token = fs.readFileSync(expandHome(cfg.tokenFile), 'utf8').trim();
+  let token: string;
+  try {
+    token = fs.readFileSync(expandHome(cfg.tokenFile), 'utf8').trim();
+  } catch (e) {
+    return { error: `cockpit token: ${(e as Error).message}` };
+  }
   const base = cfg.url.replace(/\/$/, '');
   let body: string;
+  let fresh: { etag: string; body: string } | null = null;
   try {
     const res = await fetch(`${base}/api/data`, {
       headers: { Authorization: `Bearer ${token}`, ...(cached ? { 'If-None-Match': cached.etag } : {}) },
@@ -85,13 +91,21 @@ export async function fetchBoard(cfg: { url: string; tokenFile: string }): Promi
     else if (res.ok) {
       body = await res.text();
       const etag = res.headers.get('etag');
-      if (etag) fs.writeFileSync(CACHE, JSON.stringify({ etag, body }));
+      if (etag) fresh = { etag, body };
     } else return { error: `cockpit HTTP ${res.status}` };
   } catch (e) {
     if (!cached) return { error: `cockpit unreachable: ${(e as Error).message}` };
     body = cached.body;
   }
-  return { board: parseBoard(JSON.parse(body) as RawBoard, base) };
+  // A body that is not the board (a login page from a proxy, say) is a notice, and is never cached.
+  let board: Board;
+  try {
+    board = parseBoard(JSON.parse(body) as RawBoard, base);
+  } catch (e) {
+    return { error: `cockpit sent something that is not the board: ${(e as Error).message.slice(0, 80)}` };
+  }
+  if (fresh) fs.writeFileSync(CACHE, JSON.stringify(fresh));
+  return { board };
 }
 
 export function parseBoard(raw: RawBoard, base: string): Board {

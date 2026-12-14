@@ -277,7 +277,14 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
     track: inp.track,
     threads,
     groups: [...groups.values()].sort((a, b) => a.cluster.localeCompare(b.cluster) || a.key.localeCompare(b.key)),
-    usage: Object.fromEntries([...new Set(allBars.map((b) => b.cluster))].sort().map((c) => [c, inp.polls[c]?.usage ?? []])),
+    // Node-hours from whichever answered last: the job poll, or the queue probe (which runs even
+    // when a cluster has nothing live to poll, so ended jobs stop counting up).
+    usage: Object.fromEntries([...new Set([...allBars.map((b) => b.cluster), ...Object.keys(inp.queues ?? {})])].sort().map((c) => {
+      const p = inp.polls[c];
+      const q = inp.queues?.[c];
+      const fromQueue = q?.usage && (!p?.usage || (q.okAt ?? 0) > (p.okAt ?? 0));
+      return [c, (fromQueue ? q!.usage : p?.usage) ?? []];
+    })),
     // Clusters that answered once, and those a thread uses (to say they cannot be reached).
     queues: Object.fromEntries(Object.entries(inp.queues ?? {}).sort(([a], [b]) => a.localeCompare(b))
       .flatMap(([c, q]) => ((q.okAt && q.lanes.length) || (q.error && allBars.some((b) => b.cluster === c))
@@ -308,12 +315,16 @@ function span(j: PanelJob, now: number): [number, number] {
    lane go there; the allocation fills the rest, one bar per unbroken stretch of lanes, named
    only on the first. Lanes are relative to the unit; `k` is how many it takes. */
 function unitLanes(u: Unit): { bars: PanelBar[]; k: number } {
-  const k = Math.min(MAX_LANES_PER_JOB, Math.max(1, u.gpus, u.runs.length, ...u.runs.map((r) => (r.lane ?? -1) + 1)));
+  // Notes may count lanes from 1: none on 0, and the highest one is the last GPU ("lane 1".."lane 4"
+  // of a 4-GPU job). Decided before sizing, so such a job is 4 lanes, not 5.
+  const named = u.runs.flatMap((r) => (r.lane === null ? [] : [r.lane]));
+  const oneBased = named.length > 0 && named.every((l) => l >= 1) && Math.max(...named) >= Math.max(u.gpus, u.runs.length);
+  const laneOf = (l: number) => (oneBased ? l - 1 : l);
+  const k = Math.min(MAX_LANES_PER_JOB, Math.max(1, u.gpus, u.runs.length, ...named.map((l) => laneOf(l) + 1)));
   const slots: (PanelJob | null)[] = new Array(k).fill(null);
-  const oneBased = u.runs.some((r) => r.lane !== null && r.lane >= k) && u.runs.every((r) => r.lane === null || r.lane >= 1);
   const unplaced: PanelJob[] = [];
   for (const r of u.runs) {
-    const i = r.lane === null ? -1 : (oneBased ? r.lane - 1 : r.lane) % k;
+    const i = r.lane === null ? -1 : laneOf(r.lane) % k;
     if (i >= 0 && !slots[i]) slots[i] = r.job;
     else unplaced.push(r.job);
   }
@@ -323,7 +334,7 @@ function unitLanes(u: Unit): { bars: PanelBar[]; k: number } {
     else slots.push(job);
   }
   const bars: PanelBar[] = [];
-  let named = false;
+  let labelled = false;
   for (let i = 0; i < slots.length; i++) {
     const job = slots[i];
     if (job) {
@@ -332,9 +343,13 @@ function unitLanes(u: Unit): { bars: PanelBar[]; k: number } {
     }
     let rows = 1;
     while (i + rows < slots.length && !slots[i + rows]) rows++;
-    const a = u.alloc!;
-    bars.push({ ...a, bar: `${a.key}#${i}`, lane: i, rows, label: named ? '' : a.name });
-    named = true;
+    // The allocation fills the lanes no run holds; with no allocation known (not polled yet, or its
+    // cluster unreachable) they stay empty.
+    const a = u.alloc;
+    if (a) {
+      bars.push({ ...a, bar: `${a.key}#${i}`, lane: i, rows, label: labelled ? '' : a.name });
+      labelled = true;
+    }
     i += rows - 1;
   }
   return { bars, k: slots.length };

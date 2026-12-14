@@ -39,7 +39,7 @@ interface State {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VIEW = path.join(HERE, '..', 'dist', 'view.js');
 
-const STATE_VERSION = 11;
+const STATE_VERSION = 12;
 
 function loadState(): State {
   const fresh: State = {
@@ -49,7 +49,8 @@ function loadState(): State {
   try {
     const s = { ...fresh, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) } as State;
     // Re-read transcripts and re-ask clusters (for fields older polls did not fetch); colours stay.
-    if (s.version !== STATE_VERSION) Object.assign(s, { version: STATE_VERSION, transcripts: {}, polls: {}, adopted: {} });
+    // Adopted follow-ups stay: once they start, squeue no longer shows what they waited on.
+    if (s.version !== STATE_VERSION) Object.assign(s, { version: STATE_VERSION, transcripts: {}, polls: {} });
     return s;
   } catch {
     return fresh;
@@ -63,14 +64,14 @@ function saveState(s: State): void {
   fs.renameSync(tmp, STATE_FILE);
 }
 
-/* How to run a query on a cluster: the configured command, else the ssh prefix or
-   wrapper script of the newest submission that had one. */
+/* How to run a query on a cluster: the configured command, else the ssh prefix of the newest
+   submission that had one, or its wrapper script if the config trusts wrappers. */
 function execFor(cfg: Config, cluster: string, subs: Submission[]): string[] | null {
   const rule = cfg.clusters.find((c) => c.name === cluster);
   if (rule?.exec?.length) return rule.exec.map(expandHome);
   for (const s of [...subs].sort((a, b) => b.at - a.at)) {
     if (s.ssh) return s.ssh;
-    if (s.wrapper && fs.existsSync(s.wrapper)) return [s.wrapper];
+    if (cfg.trustWrappers && s.wrapper && fs.existsSync(s.wrapper)) return [s.wrapper];
   }
   return null;
 }
@@ -121,7 +122,7 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
 
   let board: Board | null = null;
   if (cfg.cockpit) {
-    const b = await fetchBoard(cfg.cockpit);
+    const b = await fetchBoard(cfg.cockpit).catch((e: Error) => ({ error: `cockpit: ${e.message}` }));
     if ('board' in b) board = b.board;
     else notices.push({ cluster: 'cockpit', level: 'warn', text: b.error });
   }
@@ -168,7 +169,19 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
     q.at = now;
     const res = await pollQueues(exec, cfg.clusters.find((c) => c.name === cluster)?.lanes);
     if ('error' in res) q.error = res.error;
-    else Object.assign(q, { okAt: now, error: null, lanes: res.lanes });
+    else {
+      Object.assign(q, { okAt: now, error: null, lanes: res.lanes });
+      if (res.usage) q.usage = res.usage;
+      // A job cached as over that is queued or running again (requeued under the same id) is
+      // asked about afresh on the next pass, even when nothing else there is live.
+      const p = state.polls[cluster];
+      if (p)
+        for (const id of res.mine)
+          if (p.jobs[id] && p.jobs[id]!.state !== 'running' && p.jobs[id]!.state !== 'queued') {
+            delete p.jobs[id];
+            delete p.missing?.[id];
+          }
+    }
     try {
       appendHistory('error' in res ? { t: now, cluster, error: res.error } : { t: now, cluster, lanes: res.lanes, load: res.load });
     } catch (e) {
@@ -210,7 +223,16 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
       if (res.usage) prev.usage = res.usage;
       for (const [id, j] of res.jobs) prev.jobs[id] = j;
       prev.missing ??= {};
-      for (const id of w.ids) if (!res.jobs.has(id)) prev.missing[id] = now;
+      // Unknown only if accounting answered and the queue does not list it either: a silent sacct
+      // (slurmdbd down) must not hide every job for a week.
+      if (res.acctAnswered) for (const id of w.ids) if (!res.jobs.has(id) && !res.queued.has(id)) prev.missing[id] = now;
+      // A job cached as over that is queued or running again (requeued under the same id) is asked
+      // about afresh on the next pass.
+      for (const id of w.all)
+        if (res.queued.has(id) && prev.jobs[id] && prev.jobs[id]!.state !== 'running' && prev.jobs[id]!.state !== 'queued') {
+          delete prev.jobs[id];
+          delete prev.missing[id];
+        }
       const adopted = (state.adopted[cluster] ??= {});
       for (const [child, parent] of res.followers) adopted[child] = parent;
     }),
@@ -226,7 +248,8 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
     // names them (else they would look new and be asked about on every pass).
     const named = wanted.get(cluster)!.all;
     for (const [id, j] of Object.entries(p.jobs)) if ((j.end ?? now) < lookback && !named.has(id)) delete p.jobs[id];
-    for (const [id, at] of Object.entries(p.missing ?? {})) if (at < lookback) delete p.missing![id];
+    // Unknown ids are asked again after an hour, in case the answer that hid them was wrong.
+    for (const [id, at] of Object.entries(p.missing ?? {})) if (at < now - 3600) delete p.missing![id];
     for (const child of Object.keys(state.adopted[cluster] ?? {}))
       if (p.missing?.[child] || (p.jobs[child]?.end ?? now) < lookback) delete state.adopted[cluster]![child];
   }

@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assemble, FAMILIES } from '../src/assemble.ts';
-import type { PanelSection } from '../src/types.ts';
+import { assemble, FAMILIES, pack } from '../src/assemble.ts';
+import type { PanelJob, PanelSection } from '../src/types.ts';
 import { idleFromIoreg, shouldWrite } from '../src/poll.ts';
-import { parseBoard, resolveRef } from '../src/cockpit.ts';
-import { classify, DEFAULT_CLUSTERS, type ClusterRule } from '../src/config.ts';
+import { fetchBoard, parseBoard, resolveRef } from '../src/cockpit.ts';
+import { classify, DEFAULT_CLUSTERS, loadConfig, type ClusterRule } from '../src/config.ts';
 import { threadsFromSessions } from '../src/cmux.ts';
 import { nodeHours, parseUsage, SIZES_SPLIT } from '../src/usage.ts';
 import { HISTORY_HOURS } from '../src/zoom.ts';
 import { appendHistory, readHistory, toCsv } from '../src/history.ts';
 import { lanesFor, laneUse, optionOf, parseInfo, parseTest, testQuery } from '../src/queues.ts';
-import { followersIn, gpusIn, limitSeconds, parseQuery, QUERY_SPLIT, stateOf } from '../src/slurm.ts';
+import { followersIn, gpusIn, limitSeconds, liveness, parseQuery, QUERY_SPLIT, stateOf } from '../src/slurm.ts';
 import { jobIdsIn, jobNameOf, runsSbatch, sbatchTarget, scanTranscript, shellWords, sshPrefix, stripHeredocs, wrapperOf } from '../src/transcripts.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -508,4 +508,42 @@ test('history: partition load from sinfo and squeue counts, kept as JSON lines a
   assert.equal(csv[1], '1970-01-01T00:16:40.000Z,X,lane,debug,10,1,1,jobs,1,0,,,,,,,');
   assert.equal(csv[2], '1970-01-01T00:16:40.000Z,X,partition,gpu,,,,,,,300,20,8,328,250,47,');
   assert.match(csv[3]!, /,error,.*"ssh: connect timed out, again"$/);
+});
+
+test('lanes: no allocation known leaves unclaimed lanes empty; lanes numbered from 1 shift down', () => {
+  const run = (key: string): PanelJob => ({ key, name: key, cluster: 'X', group: 'g', state: 'running', start: 100, last: null, end: 200, duration: 100, jobId: null, note: '', url: null });
+  const empty = pack([{ cluster: 'X', alloc: null, gpus: 4, runs: [{ job: run('r1'), lane: 1 }] }], 150, 'X');
+  assert.deepEqual(empty.bars.map((b) => [b.key, b.lane]), [['r1', 1]]);
+  const oneBased = pack([{ cluster: 'X', alloc: run('alloc'), gpus: 4, runs: [1, 2, 3, 4].map((l) => ({ job: run(`r${l}`), lane: l })) }], 150, 'X');
+  assert.equal(oneBased.lanes, 4);
+  assert.deepEqual(oneBased.bars.map((b) => [b.key, b.lane]), [['r1', 0], ['r2', 1], ['r3', 2], ['r4', 3]]);
+});
+
+test('a silent sacct is not "no such job"; squeue lists what is queued or running', () => {
+  const quiet = liveness(`\n${QUERY_SPLIT}\n41|a|PENDING|1|0|0|1:00|Priority|\n@@cmux-jobs-usage@@\n@@cmux-jobs-sizes@@\n`);
+  assert.equal(quiet.acctAnswered, false);
+  assert.deepEqual([...quiet.queued], ['41']);
+  assert.equal(liveness(`41|a|PENDING|1|0|0|1:00|Priority||\n${QUERY_SPLIT}\n`).acctAnswered, true);
+});
+
+test('a submission whose command failed afterwards still counts, by its "Submitted batch job" line only', () => {
+  assert.deepEqual(jobIdsIn(`sbatch --parsable a.sbatch; tail x.out`, 'Submitted batch job 41343824\ntail: x.out: No such file', true), ['41343824']);
+  assert.deepEqual(jobIdsIn(`sbatch --parsable a.sbatch; tail x.out`, '41343825\ntail: x.out: No such file', true), []);
+});
+
+test('config: a rule that only adds exec keeps the built-in patterns; lanes without args are empty', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cmuxj-cfg-'));
+  const f = path.join(dir, 'config.json');
+  fs.writeFileSync(f, JSON.stringify({ clusters: [{ name: 'Jed', exec: ['ssh', 'jed'], lanes: [{ label: 'debug' }] }] }));
+  const cfg = loadConfig(f);
+  const jed = cfg.clusters.find((c) => c.name === 'Jed')!;
+  assert.ok(jed.match.length > 0);
+  assert.equal(classify(`ssh jed 'sbatch a.sh'`, cfg.clusters), 'Jed');
+  assert.deepEqual(jed.lanes, [{ label: 'debug', args: [] }]);
+  assert.equal(cfg.trustWrappers, false);
+});
+
+test('cockpit: a missing token is a notice, not a crash', async () => {
+  const r = await fetchBoard({ url: 'https://cockpit.example', tokenFile: path.join(os.tmpdir(), 'no-such-token-file') });
+  assert.ok('error' in r && /token/.test(r.error));
 });

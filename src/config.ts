@@ -37,6 +37,10 @@ export interface Config {
   lookbackDays: number;
   cockpit: { url: string; tokenFile: string } | null;
   clusters: ClusterRule[];
+  /** Run a wrapper script a transcript submitted through (`/path/cscs.sh 'sbatch …'`) to poll its
+      cluster. Off by default: such a script may do more than pass the query on (sync, deploy),
+      and it would do that on every poll. */
+  trustWrappers: boolean;
   /** Where the panel is written; cmux hot-reloads it. */
   sidebarFile: string;
   cmux: string;
@@ -84,7 +88,13 @@ export function loadConfig(file = CONFIG_FILE): Config {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`${file}: ${(e as Error).message}`);
   }
-  const userClusters = user.clusters ?? [];
+  // A rule may only add an exec or lanes to a built-in cluster: it keeps the built-in patterns.
+  // Lanes without args count as empty (drop that lane).
+  const userClusters = (user.clusters ?? []).map((c) => ({
+    ...c,
+    match: c.match ?? DEFAULT_CLUSTERS.find((d) => d.name.toLowerCase() === c.name.toLowerCase())?.match ?? [],
+    lanes: c.lanes?.map((l) => ({ ...l, args: l.args ?? [] })),
+  }));
   const named = new Set(userClusters.map((c) => c.name.toLowerCase()));
   return {
     span: user.span ?? 8,
@@ -96,6 +106,7 @@ export function loadConfig(file = CONFIG_FILE): Config {
     queueSeconds: user.queueSeconds ?? 600,
     lookbackDays: user.lookbackDays ?? 7,
     cockpit: user.cockpit ?? null,
+    trustWrappers: user.trustWrappers ?? false,
     // A user rule replaces the default of the same name and is tried first.
     clusters: [...userClusters, ...DEFAULT_CLUSTERS.filter((c) => !named.has(c.name.toLowerCase()))],
     sidebarFile: expandHome(user.sidebarFile ?? '~/.config/cmux/sidebars/jobs.js'),

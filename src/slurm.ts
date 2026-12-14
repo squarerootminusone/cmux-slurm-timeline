@@ -73,12 +73,17 @@ export function remoteQuery(ids: string[]): string {
     `echo ${QUERY_SPLIT}`,
     `squeue -h -u "$USER" -o '%i|%j|%T|%V|%S|%e|%l|%r|%E' 2>/dev/null`,
     `echo ${USAGE_SPLIT}`,
-    // Every allocation of yours in the last USAGE_DAYS, for node-hours.
-    `sacct -X -n -P -u "$USER" -S now-${USAGE_DAYS}days -E now --format=JobID,Start,End,NNodes,Partition,AllocTRES 2>/dev/null`,
-    `echo ${SIZES_SPLIT}`,
-    `sinfo -h -o '%P|%c|%G' 2>/dev/null`,
+    USAGE_QUERY,
   ].join('; ');
 }
+
+/* Every allocation of yours in the last USAGE_DAYS, for node-hours, then node sizes. Run by the job
+   poll and by the queue probe, so node-hours stay current on a cluster with nothing live to poll. */
+export const USAGE_QUERY = [
+  `sacct -X -n -P -u "$USER" -S now-${USAGE_DAYS}days -E now --format=JobID,Start,End,NNodes,Partition,AllocTRES 2>/dev/null`,
+  `echo ${SIZES_SPLIT}`,
+  `sinfo -h -o '%P|%c|%G' 2>/dev/null`,
+].join('; ');
 
 /* Parse both halves and fold array tasks into one job per base id. */
 export function parseQuery(out: string, wanted: Set<string>): Map<string, SlurmJob> {
@@ -184,16 +189,34 @@ export function followersIn(out: string, owned: Set<string>): Map<string, string
   return found;
 }
 
+/* Base ids squeue lists for you (pending or running now), and whether sacct printed anything at
+   all: with accounting down, sacct prints nothing and every id would look unknown. */
+export function liveness(out: string): { queued: Set<string>; acctAnswered: boolean } {
+  const [acct = '', rest = ''] = out.split(QUERY_SPLIT);
+  const [queue = '', usage = ''] = rest.split(USAGE_SPLIT);
+  const queued = new Set<string>();
+  for (const line of queue.split('\n')) {
+    const id = line.trim().split('|')[0];
+    if (id) queued.add(id.split(/[_.+]/)[0]!);
+  }
+  const rows = (t: string) => t.split(SIZES_SPLIT)[0]!.split('\n').some((l) => l.includes('|'));
+  return { queued, acctAnswered: rows(acct) || rows(usage) };
+}
+
 export async function pollSlurm(
   exec: string[],
   ids: string[],
   owned: Set<string>
-): Promise<{ jobs: Map<string, SlurmJob>; followers: Map<string, string>; usage: UsageSpan[] | null } | { error: string }> {
+): Promise<
+  { jobs: Map<string, SlurmJob>; followers: Map<string, string>; usage: UsageSpan[] | null; queued: Set<string>; acctAnswered: boolean } | { error: string }
+> {
   const r = await run([...withPooling(exec), remoteQuery(ids)]);
   if (!r.out.includes(QUERY_SPLIT)) {
     const err = r.err.trim().split('\n').filter(Boolean).pop() ?? 'no answer';
     return { error: err.slice(0, 160) };
   }
-  const usage = r.out.includes(USAGE_SPLIT) ? parseUsage(r.out.split(USAGE_SPLIT)[1]!) : null;
-  return { jobs: parseQuery(r.out, new Set(ids)), followers: followersIn(r.out, owned), usage };
+  // Usage only when the answer is whole: a poll cut off by the timeout has part of the rows and no
+  // node sizes, which would count partial-node jobs as whole nodes.
+  const usage = r.ok && r.out.includes(SIZES_SPLIT) ? parseUsage(r.out.split(USAGE_SPLIT)[1]!) : null;
+  return { jobs: parseQuery(r.out, new Set(ids)), followers: followersIn(r.out, owned), usage, ...liveness(r.out) };
 }
