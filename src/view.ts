@@ -412,8 +412,7 @@ function waitText(l: QueueLane, at: number): string {
   const m = Math.max(0, l.start - at) / 60;
   return m < 59.5 ? `${Math.round(m)}m` : `${Math.round(m / 60)}h`;
 }
-const UNIT = { jobs: '', gpus: 'g', nodes: 'n' } as const;
-const occText = (l: QueueLane) => `${l.held}/${l.cap === null ? '-' : l.cap + UNIT[l.unit]}`;
+const occText = (l: QueueLane) => `${l.held}/${l.cap ?? '-'}`;
 
 /* Green at 0, yellow half full, red at the cap; plain without a per-user cap, grey once stale. */
 function hsl(h: number, s: number, l: number): string {
