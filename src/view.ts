@@ -376,8 +376,9 @@ function axis(): View {
         .frame(() => ({ width: w(), height: 15 }))
         .marginLeading(x);
     }),
-    chip('−', () => `Zoom out (${spanLabel(total())} across)`, () => zoom(1)),
-    chip('+', () => `Zoom in (${spanLabel(total())} across)`, () => zoom(-1)).marginLeading(TRACK - ZOOM_W),
+    // Placed by a wrapper's padding: a node's own margin would widen its tap area across the row.
+    at(() => 0, 0, chip('−', () => `Zoom out (${spanLabel(total())} across)`, () => zoom(1))),
+    at(() => TRACK - ZOOM_W, 0, chip('+', () => `Zoom in (${spanLabel(total())} across)`, () => zoom(-1))),
   ]);
 }
 
