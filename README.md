@@ -2,6 +2,13 @@
 
 See what slurm jobs your cmux is currently running.
 
+<table>
+  <tr>
+    <td valign="middle"><img src="docs/panel.png" width="300"></td>
+    <td valign="middle"><img src="docs/panel-jobs.jpg" width="300"></td>
+  </tr>
+</table>
+
 ## How it knows what you're running
 
 - It lists your open cmux workspaces and reads their Claude Code and Codex transcripts.
