@@ -16,12 +16,15 @@ interface View {
   paddingVertical(n: number): View;
   paddingTop(n: Bind<number>): View;
   paddingLeading(n: Bind<number>): View;
+  paddingTrailing(n: Bind<number>): View;
+  paddingBottom(n: Bind<number>): View;
   marginLeading(n: Bind<number>): View;
   background(c: Bind<string>): View;
   hoverBackground(c: string): View;
   /** Shown only while the nearest ancestor with hoverBackground is hovered (opacity, so layout holds). */
   showOnHover(): View;
   cornerRadius(n: number): View;
+  borderColor(c: Bind<string>): View;
   opacity(n: Bind<number>): View;
   frame(f: Bind<Record<string, number | string>>): View;
   fixedSize(axis?: string): View;
@@ -29,6 +32,7 @@ interface View {
   fill(c: Bind<string>): View;
   stroke(c: Bind<string>): View;
   strokeWidth(n: Bind<number>): View;
+  /** Accepted, but cmux (0.65) draws no tooltip for it. */
   help(text: Bind<string>): View;
   cursor(kind: string): View;
   onTap(fn: () => void): View;

@@ -12,6 +12,8 @@ export interface CockpitRun {
   url: string;
   title: string;
   fullTitle: string;
+  /** What the run is, as plain text cut to a tooltip's length. */
+  description: string;
   status: string;
   runningSince: number | null;
   estimateMin: number | null;
@@ -34,6 +36,7 @@ interface RawExperiment {
   afterIds?: string[];
   title: string;
   shortTitle?: string | null;
+  description?: string | null;
   status: string;
   trashed?: boolean;
   timings?: { estimateMin?: number } | null;
@@ -108,12 +111,24 @@ export async function fetchBoard(cfg: { url: string; tokenFile: string }): Promi
   return { board };
 }
 
+/* A board description as plain text: `[[exp:id]]` links become the run's title, markdown marks go. */
+const MAX_DESCRIPTION = 300;
+function plain(text: string, titles: Map<string, string>): string {
+  const s = text
+    .replace(/\[\[(?:(\w+):)?([^\]]+)\]\]/g, (_, kind: string | undefined, ref: string) => (kind === 'exp' ? titles.get(ref) ?? 'another run' : ref))
+    .replace(/\*\*|`/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return s.length <= MAX_DESCRIPTION ? s : s.slice(0, MAX_DESCRIPTION).replace(/\s+\S*$/, '') + '…';
+}
+
 export function parseBoard(raw: RawBoard, base: string): Board {
   const podList = Array.isArray(raw.pods) ? raw.pods : raw.pods?.pods ?? [];
   const pods = new Map(podList.map((p) => [p.id, p as { id: string; name: string; provider?: string; gpu?: string }]));
   const entries: Board['entries'] = [];
   const all: CockpitRun[] = [];
   const parents = new Set<string>();
+  const titles = new Map([...(raw.ideas ?? []), ...(raw.projects ?? [])].flatMap((e) => (e.experiments ?? []).map((x) => [x.id, x.shortTitle || x.title] as const)));
   for (const [tab, list] of [['research', raw.ideas ?? []], ['projects', raw.projects ?? []]] as const) {
     for (const e of list) {
       entries.push({ id: e.id, title: e.title, slug: e.slug || e.id });
@@ -135,6 +150,7 @@ export function parseBoard(raw: RawBoard, base: string): Board {
           url: `${base}/${tab}/${e.slug || e.id}?exp=${x.id}`,
           title: x.shortTitle || x.title,
           fullTitle: x.title,
+          description: plain(x.description || (x.shortTitle ? x.title : ''), titles),
           status: x.status,
           runningSince: x.runningSince ?? null,
           estimateMin: x.timings?.estimateMin ?? null,

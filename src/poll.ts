@@ -43,7 +43,7 @@ interface State {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VIEW = path.join(HERE, '..', 'dist', 'view.js');
 
-const STATE_VERSION = 14;
+const STATE_VERSION = 15;
 
 function loadState(): State {
   const fresh: State = {
@@ -96,7 +96,7 @@ export function withFollowers(subs: Submission[], adopted: Record<string, Record
     for (const [child, p] of Object.entries(kids))
       if (p === parent.jobId && !have.has(child)) {
         have.add(child);
-        out.push({ ...parent, jobId: child, name: 'follow-up' });
+        out.push({ ...parent, jobId: child, name: 'follow-up', description: `Runs after job ${parent.jobId}` });
       }
   }
   return out;
@@ -136,8 +136,8 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
     workspaceId: t.workspaceId,
     title: t.title,
     surfaceId: t.surfaceId,
-    subs: withFollowers(t.transcripts.flatMap((f) => state.transcripts[f]?.subs ?? []).filter((s) => s.at >= lookback), state.adopted, cfg),
-    refs: t.transcripts.flatMap((f) => state.transcripts[f]?.refs ?? []),
+    subs: withFollowers(t.transcripts.flatMap((f) => (state.transcripts[f]?.subs ?? []).map((s) => ({ ...s, surfaceId: t.surfaces[f] }))).filter((s) => s.at >= lookback), state.adopted, cfg),
+    refs: t.transcripts.flatMap((f) => (state.transcripts[f]?.refs ?? []).map((r) => ({ ...r, surfaceId: t.surfaces[f] }))),
   }));
 
   let board: Board | null = null;

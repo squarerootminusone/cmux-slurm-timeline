@@ -9,6 +9,8 @@ See what slurm jobs your cmux is currently running.
   </tr>
 </table>
 
+Hover a job to see what it is for; click it to go to the Claude thread that submitted it.
+
 ## How it knows what you're running
 
 - It lists your open cmux workspaces and reads their Claude Code and Codex transcripts.

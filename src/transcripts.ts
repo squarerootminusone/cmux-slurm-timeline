@@ -10,6 +10,8 @@ export interface Submission {
   /** The command that ran sbatch (trimmed), for cluster matching. */
   cmd: string;
   name: string;
+  /** What the agent said the command does (Claude Code's Bash `description`); Codex gives none. */
+  description?: string;
   /** `ssh … host` argv prefix, when the command ran sbatch over a plain ssh. */
   ssh: string[] | null;
   /** A wrapper script that runs its argument remotely (e.g. cscs.sh), when one was used. */
@@ -29,6 +31,7 @@ export interface CockpitRef {
 interface Pending {
   kind: 'sbatch';
   cmd: string;
+  description?: string;
 }
 
 export interface TranscriptState {
@@ -44,6 +47,7 @@ export interface TranscriptState {
 interface Background {
   file: string;
   cmd: string;
+  description?: string;
   at: number;
   /** Bytes of the file already read for ids. */
   size: number;
@@ -293,7 +297,7 @@ export function jobNameOf(cmd: string): string {
   return script ? script[1]! : 'sbatch job';
 }
 
-function noteSubmission(command: string, output: string, at: number, st: TranscriptState, failed = false): void {
+function noteSubmission(command: string, output: string, at: number, st: TranscriptState, failed = false, description?: string): void {
   const ids = jobIdsIn(command, output, failed);
   if (!ids.length) return;
   const { target, ssh } = sbatchTarget(command);
@@ -304,7 +308,7 @@ function noteSubmission(command: string, output: string, at: number, st: Transcr
   const cmd = stripHeredocs(command).slice(0, 600);
   for (const jobId of ids) {
     st.subs = st.subs.filter((s) => s.jobId !== jobId);
-    st.subs.push({ jobId, at, cmd, name, ssh, wrapper, via, target });
+    st.subs.push({ jobId, at, cmd, name, description, ssh, wrapper, via, target });
   }
   if (st.subs.length > MAX_SUBS) st.subs.splice(0, st.subs.length - MAX_SUBS);
 }
@@ -352,22 +356,25 @@ function handle(line: string, st: TranscriptState): void {
     if (b.type === 'tool_use' && b.id && b.name) {
       const input = b.input ?? {};
       if (b.name === 'Bash' && typeof input.command === 'string' && /\bsbatch\b/.test(input.command) && runsSbatch(input.command))
-        st.pending[b.id] = { kind: 'sbatch', cmd: input.command.slice(0, 50_000) };
+        st.pending[b.id] = {
+          kind: 'sbatch', cmd: input.command.slice(0, 50_000),
+          description: typeof input.description === 'string' ? input.description.slice(0, 300) : undefined,
+        };
       else if (b.name.startsWith('mcp__cockpit__')) noteCockpit(b.name, input, at, st);
     } else if (b.type === 'tool_result' && b.tool_use_id && st.pending[b.tool_use_id]) {
       const p = st.pending[b.tool_use_id]!;
       delete st.pending[b.tool_use_id];
       const text = textOf(b.content);
       if (b.is_error) {
-        noteSubmission(p.cmd, text, at, st, true);
+        noteSubmission(p.cmd, text, at, st, true, p.description);
         continue;
       }
       // "Command running in background with ID: …" or "Command was moved to the background (ID: …) …".
       const bg = /^Command (?:running in|was moved to the) background\b[^\n]*?Output is being written to: (\S+\.output)\b/.exec(text);
       if (bg) {
-        st.background.push({ file: bg[1]!, cmd: p.cmd, at, size: 0 });
+        st.background.push({ file: bg[1]!, cmd: p.cmd, description: p.description, at, size: 0 });
         if (st.background.length > MAX_BACKGROUND) st.background.splice(0, st.background.length - MAX_BACKGROUND);
-      } else noteSubmission(p.cmd, text, at, st);
+      } else noteSubmission(p.cmd, text, at, st, false, p.description);
     }
   }
 }
@@ -435,7 +442,7 @@ function readBackground(st: TranscriptState): void {
       return false;
     }
     if (size !== b.size && size <= MAX_BACKGROUND_BYTES) {
-      noteSubmission(b.cmd, fs.readFileSync(b.file, 'utf8'), b.at, st);
+      noteSubmission(b.cmd, fs.readFileSync(b.file, 'utf8'), b.at, st, false, b.description);
       b.size = size;
     }
     return true;

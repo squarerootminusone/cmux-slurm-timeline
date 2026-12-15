@@ -22,10 +22,18 @@ export interface PanelJob {
   end: number;
   /** Seconds; used to draw a queued job that has no start estimate. */
   duration: number;
+  /** What `end` and `duration` rest on: the job's time limit (an upper bound), an estimate (progress
+      or a planned run time), or null = a guess, only good for drawing. */
+  basis: 'limit' | 'estimate' | null;
   /** Slurm job id (allocation), when known. */
   jobId: string | null;
   /** What a queued job waits on, or why it ended. Short. */
   note: string;
+  /** What the job is for, shown on hover; empty when nobody said. */
+  description: string;
+  /** Terminal of the agent that submitted it, focused on tap; null = the thread's. */
+  surfaceId: string | null;
+  /** Its cockpit page, in the context menu. */
   url: string | null;
 }
 
@@ -54,7 +62,7 @@ export interface PanelThread {
   id: string;
   /** Used only when the panel cannot see the workspace's title. */
   title: string;
-  /** The agent's terminal, focused on tap. */
+  /** The agent's terminal, focused on tap (a job may name another in the same workspace). */
   surfaceId: string | null;
   /** One per run or allocation, for counts and the legend. */
   jobs: PanelJob[];

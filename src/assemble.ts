@@ -27,8 +27,9 @@ export interface ThreadInput {
   workspaceId: string;
   title: string;
   surfaceId: string | null;
-  subs: Submission[];
-  refs: CockpitRef[];
+  /** Each with the terminal of the agent it came from, when known. */
+  subs: (Submission & { surfaceId?: string | null })[];
+  refs: (CockpitRef & { surfaceId?: string | null })[];
 }
 
 export interface AssembleInput {
@@ -99,7 +100,7 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
   const jobOf = (cluster: string, id: string): SlurmJob | null => inp.polls[cluster]?.jobs[id] ?? null;
 
   // A cockpit run belongs to the thread that touched it last.
-  const owner = new Map<string, { thread: string; at: number }>();
+  const owner = new Map<string, { thread: string; surfaceId: string | null; at: number }>();
   const runs = new Map<string, CockpitRun>();
   if (inp.board) {
     for (const t of inp.threads) {
@@ -108,19 +109,19 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
         if (!r || inp.board.parents.has(r.id) || !runState(r)) continue;
         runs.set(r.id, r);
         const o = owner.get(r.id);
-        if (!o || ref.at > o.at) owner.set(r.id, { thread: t.workspaceId, at: ref.at });
+        if (!o || ref.at > o.at) owner.set(r.id, { thread: t.workspaceId, surfaceId: ref.surfaceId ?? null, at: ref.at });
       }
     }
   }
 
-  // A Slurm job opens the cockpit run whose notes name it (the newest, if several do).
+  // A Slurm job is described by, and links to, the cockpit run whose notes name it (the newest, if several do).
   const runByJob = new Map<string, CockpitRun>();
   for (const r of inp.board?.all ?? [])
     if (r.jobId && (runByJob.get(r.jobId)?.runningSince ?? -1) < (r.runningSince ?? 0)) runByJob.set(r.jobId, r);
 
   const threads: PanelThread[] = [];
   for (const t of inp.threads) {
-    // A job with no run of its own opens the idea this thread touched last.
+    // A job with no run of its own links to the idea this thread touched last.
     let ideaUrl: string | null = null;
     let ideaAt = -1;
     if (inp.board)
@@ -129,7 +130,7 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
         const r = resolveRef(inp.board, ref.target, ref.experiment);
         if (r) [ideaUrl, ideaAt] = [r.url.split('?')[0]!, ref.at];
       }
-    const subByJob = new Map<string, { sub: Submission; cluster: string }>();
+    const subByJob = new Map<string, { sub: ThreadInput['subs'][number]; cluster: string }>();
     for (const s of t.subs) {
       const cluster = clusterOfSub(s, rules);
       if (cluster !== 'unknown') subByJob.set(s.jobId, { sub: s, cluster });
@@ -137,12 +138,17 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
 
     // Allocations: every Slurm job this thread submitted, plus those its cockpit runs live in.
     const allocs = new Map<string, { job: PanelJob; gpus: number }>();
-    const allocBar = (cluster: string, jobId: string, sub: Submission | null): void => {
+    const allocBar = (cluster: string, jobId: string, sub: ThreadInput['subs'][number] | null): void => {
       const key = groupKey(cluster, jobId, null);
       if (allocs.has(key) || inp.polls[cluster]?.missing?.[jobId]) return;
       const j = jobOf(cluster, jobId);
       if (!j && !sub) return;
-      const job = slurmJob(cluster, jobId, j, sub, inp.polls[cluster], now, runByJob.get(jobId)?.url ?? ideaUrl);
+      const run = runByJob.get(jobId);
+      const job = slurmJob(cluster, jobId, j, sub, inp.polls[cluster], now, {
+        description: run?.description || sub?.description || '',
+        surfaceId: sub?.surfaceId ?? null,
+        url: run?.url ?? ideaUrl,
+      });
       if (job) allocs.set(key, { job, gpus: j?.gpus ?? 0 });
     };
     for (const [jobId, { sub, cluster }] of subByJob) allocBar(cluster, jobId, sub);
@@ -180,7 +186,10 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
         lane: r.lane,
         job: {
           key: `cockpit:${r.id}`, name: r.title, cluster, group: groupKey(cluster, r.jobId, r.podName),
-          state, start, last, end: start === null ? 0 : end, duration, jobId: r.jobId, note, url: r.url,
+          state, start, last, end: start === null ? 0 : end, duration, jobId: r.jobId, note,
+          basis: r.estimateMin || (state === 'running' && r.pct && r.pct > 0.01 && beat > from) ? 'estimate' : null,
+          description: r.description || viaSub?.sub.description || '',
+          surfaceId: owner.get(r.id)!.surfaceId, url: r.url,
         },
       });
     }
@@ -200,8 +209,8 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
     }
     // A running allocation is expected to end with its runs, not at its time limit.
     for (const u of units) {
-      const ends = u.runs.filter((r) => r.job.start !== null).map((r) => r.job.end);
-      if (u.alloc?.state === 'running' && ends.length) u.alloc.end = Math.min(u.alloc.end, Math.max(...ends));
+      const last = u.runs.filter((r) => r.job.start !== null).map((r) => r.job).sort((a, b) => b.end - a.end)[0];
+      if (u.alloc?.state === 'running' && last && last.end < u.alloc.end) Object.assign(u.alloc, { end: last.end, basis: last.basis });
     }
     // Ended jobs stay as far back as the widest zoom shows; the panel draws those in its range.
     const live = (j: PanelJob) => j.state === 'running' || j.state === 'queued' || j.end >= now - HISTORY_HOURS * 3600;
@@ -394,7 +403,7 @@ export function pack(units: Unit[], now: number, prefix: string): { lanes: numbe
 
 /* One Slurm job as the panel draws it, from the last poll (or, never answered, from the
    submission alone). */
-function slurmJob(cluster: string, jobId: string, j: SlurmJob | null, sub: Submission | null, poll: ClusterPoll | undefined, now: number, url: string | null): PanelJob | null {
+function slurmJob(cluster: string, jobId: string, j: SlurmJob | null, sub: Submission | null, poll: ClusterPoll | undefined, now: number, about: Pick<PanelJob, 'description' | 'surfaceId' | 'url'>): PanelJob | null {
   let state: JobState;
   let start: number | null, last: number | null, end: number;
   let duration = 3600;
@@ -426,7 +435,7 @@ function slurmJob(cluster: string, jobId: string, j: SlurmJob | null, sub: Submi
     note = poll?.error ? 'not polled: cluster unreachable' : 'not polled yet';
   }
   const name = (j?.name && j.name !== 'batch' ? j.name : sub?.name ?? `job ${jobId}`) + (j && j.tasks > 1 ? ` ×${j.tasks}` : '');
-  return { key: `slurm:${cluster}:${jobId}`, name, cluster, group: groupKey(cluster, jobId, null), state, start, last, end, duration, jobId, note, url };
+  return { key: `slurm:${cluster}:${jobId}`, name, cluster, group: groupKey(cluster, jobId, null), state, start, last, end, duration, basis: j?.limit ? 'limit' : null, jobId, note, ...about };
 }
 
 export function groupKey(cluster: string, jobId: string | null, pod: string | null): string {

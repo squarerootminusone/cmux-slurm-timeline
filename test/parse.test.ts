@@ -103,7 +103,7 @@ test('threads come from cmux session records: one per workspace, newest session 
     { workspace_id: 'ws-b', transcript_path: null },
   ]);
   assert.equal(t.length, 1);
-  assert.deepEqual(t[0], { workspaceId: 'WS-A', title: 'idea', surfaceId: 'S-NEW', transcripts: ['/t/1.jsonl', '/t/2.jsonl'] });
+  assert.deepEqual(t[0], { workspaceId: 'WS-A', title: 'idea', surfaceId: 'S-NEW', transcripts: ['/t/1.jsonl', '/t/2.jsonl'], surfaces: { '/t/1.jsonl': 'S-OLD', '/t/2.jsonl': 'S-NEW' } });
 });
 
 test('threads include Codex sessions, not agents whose transcripts cannot be read', () => {
@@ -180,7 +180,9 @@ test('one thread, many jobs on two clusters; a shared allocation keeps one colou
   assert.equal(lane.last, null, 'its allocation was running at the latest poll: the panel shades it to now, the file does not change');
   const beat = Math.floor((NOW - 1800) / 1800) * 1800; // beats count in 30-minute steps
   assert.equal(lane.end, NOW - 3 * 3600 + (beat - (NOW - 3 * 3600)) / 0.25, 'end extrapolated from the progress beat, not the poll');
+  assert.equal(lane.basis, 'estimate');
   const jed = w1!.jobs.find((j) => j.cluster === 'Jed')!;
+  assert.equal(jed.basis, 'limit', 'a bare Slurm job only has its time limit');
   assert.equal(jed.name, 'ce ×120');
   assert.equal(jed.last, NOW - 600, 'Jed is not answering: shaded only up to its last answer');
   const next = w1!.jobs.find((j) => j.key === 'cockpit:next')!;
@@ -511,7 +513,7 @@ test('history: partition load from sinfo and squeue counts, kept as JSON lines a
 });
 
 test('lanes: no allocation known leaves unclaimed lanes empty; lanes numbered from 1 shift down', () => {
-  const run = (key: string): PanelJob => ({ key, name: key, cluster: 'X', group: 'g', state: 'running', start: 100, last: null, end: 200, duration: 100, jobId: null, note: '', url: null });
+  const run = (key: string): PanelJob => ({ key, name: key, cluster: 'X', group: 'g', state: 'running', start: 100, last: null, end: 200, duration: 100, basis: null, jobId: null, note: '', description: '', surfaceId: null, url: null });
   const empty = pack([{ cluster: 'X', alloc: null, gpus: 4, runs: [{ job: run('r1'), lane: 1 }] }], 150, 'X');
   assert.deepEqual(empty.bars.map((b) => [b.key, b.lane]), [['r1', 1]]);
   const oneBased = pack([{ cluster: 'X', alloc: run('alloc'), gpus: 4, runs: [1, 2, 3, 4].map((l) => ({ job: run(`r${l}`), lane: l })) }], 150, 'X');
@@ -566,4 +568,28 @@ test('a wrapper is the script that ran sbatch, and names the cluster when nothin
   assert.equal(clusterOfSub(sub, RULES), 'remote');
   assert.equal(clusterOfSub({ ...sub, wrapper: '/t/cs.sh', via: 'exec ssh -i k me@clariden.alps.cscs.ch "$@"' }, RULES), 'CSCS', "the wrapper's ssh line names the cluster");
   assert.equal(clusterOfSub({ ...sub, cmd: `/t/cs.sh 'sbatch a' # clariden`, wrapper: '/t/cs.sh', via: undefined }, RULES), 'CSCS', 'an old record reads the command first');
+});
+
+test('a job says what it is for and names the terminal of the agent that submitted it', () => {
+  const rows = [
+    { type: 'assistant', timestamp: '2026-10-21T15:03:00Z', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: "ssh clariden 'sbatch x.sbatch'", description: 'Submit the profile job' } }] } },
+    { type: 'user', timestamp: '2026-10-21T15:03:29Z', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'Submitted batch job 3713994' }] } },
+  ];
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cmuxj-')), 't.jsonl');
+  fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const [sub] = scanTranscript(file, undefined).subs;
+  assert.equal(sub!.description, 'Submit the profile job');
+
+  const b = parseBoard({ ideas: [{ id: 'i', title: 'Idea', experiments: [
+    { id: 'a', title: 'A long title', shortTitle: 'A', status: 'finished' },
+    { id: 'b', title: 'B', status: 'finished', description: 'Repeats **[[exp:a]]**\non `two` nodes', system: { notes: 'job 4242' } },
+  ] }] }, 'https://cockpit.example');
+  assert.deepEqual(b.all.map((r) => r.description), ['A long title', 'Repeats A on two nodes']);
+
+  const panel = assemble({
+    now: sub!.at + 60, span: 8, before: 12, after: 24, recent: 6, track: 240, rules: RULES, board: b, colors: {}, notices: [], polls: {},
+    threads: [{ workspaceId: 'W', title: 't', surfaceId: 'S2', refs: [], subs: [{ ...sub!, surfaceId: 'S1' }, { ...sub!, jobId: '4242' }] }],
+  });
+  assert.deepEqual(panel.threads[0]!.jobs.map((j) => [j.jobId, j.description, j.surfaceId]),
+    [['3713994', 'Submit the profile job', 'S1'], ['4242', 'Repeats A on two nodes', null]], 'a cockpit run that names the job describes it');
 });

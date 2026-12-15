@@ -11,6 +11,8 @@ export interface Thread {
   title: string;
   surfaceId: string | null;
   transcripts: string[];
+  /** Transcript → the terminal its session last ran in: a workspace can hold several agents. */
+  surfaces: Record<string, string | null>;
 }
 
 interface Session {
@@ -27,11 +29,17 @@ const AGENTS = new Set(['claude', 'codex']);
 
 export function threadsFromSessions(sessions: Session[]): Thread[] {
   const threads = new Map<string, Thread & { at: number }>();
+  const seen = new Map<string, number>();
   for (const s of sessions) {
     if (!s.workspace_id || !s.transcript_path || (s.agent && !AGENTS.has(s.agent))) continue;
     const id = s.workspace_id.toUpperCase();
-    const t = threads.get(id) ?? { workspaceId: id, title: '', surfaceId: null, transcripts: [], at: -1 };
+    const t = threads.get(id) ?? { workspaceId: id, title: '', surfaceId: null, transcripts: [], surfaces: {}, at: -1 };
     if (!t.transcripts.includes(s.transcript_path)) t.transcripts.push(s.transcript_path);
+    const key = `${id}|${s.transcript_path}`;
+    if ((s.updated_at_unix ?? 0) >= (seen.get(key) ?? -1)) {
+      seen.set(key, s.updated_at_unix ?? 0);
+      t.surfaces[s.transcript_path] = s.surface_id?.toUpperCase() ?? null;
+    }
     // The most recently active session names the thread and is the one to focus.
     if ((s.updated_at_unix ?? 0) >= t.at) {
       t.at = s.updated_at_unix ?? 0;

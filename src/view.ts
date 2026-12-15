@@ -31,12 +31,15 @@ const minute = computed(() => Math.floor(now() / 60) * 60);
 
 // ---------------------------------------------------------------------------
 // Threads: only those whose workspace is open, titled and ordered as in cmux.
-type LiveWs = { title: string; index: number; agentSurface: string | null };
+type LiveWs = { title: string; index: number; agentSurface: string | null; surfaces: string[] };
 const live = computed(() => {
   const m = new Map<string, LiveWs>();
   (data.workspaces() ?? []).forEach((w, i) => {
     const agent = (w.agents ?? []).find((a) => a.kind === 'claude' && a.surfaceId) ?? (w.agents ?? [])[0];
-    m.set(String(w.id).toUpperCase(), { title: w.title || '', index: w.index ?? i, agentSurface: agent?.surfaceId ?? null });
+    m.set(String(w.id).toUpperCase(), {
+      title: w.title || '', index: w.index ?? i, agentSurface: agent?.surfaceId ?? null,
+      surfaces: (w.agents ?? []).flatMap((a) => a.surfaceId ?? []),
+    });
   });
   return m;
 });
@@ -51,9 +54,12 @@ const open = computed(() => {
 });
 const openBars = computed(() => open().flatMap((t) => t.sections.flatMap((s) => s.bars)));
 
-function openThread(t: PanelThread): void {
+/* Select the workspace and focus its agent: `own` (the one that submitted a job) if it still runs
+   there, else the workspace's. */
+function openThread(t: PanelThread, own: string | null = null): void {
   cmux('workspace.select', { workspace_id: t.id });
-  const surface = live().get(t.id)?.agentSurface ?? t.surfaceId;
+  const ws = live().get(t.id);
+  const surface = ws?.surfaces.find((s) => s.toUpperCase() === own) ?? ws?.agentSurface ?? own ?? t.surfaceId;
   if (surface) cmux('surface.focus', { surface_id: surface, workspace_id: t.id });
 }
 
@@ -131,7 +137,7 @@ const shownJobs = computed(() => shown().flatMap((t) => t.jobs.filter(inRange)))
 // does nothing.
 const THREAD_IDS = 512;
 const SECTION_IDS = 128;
-const BAR_IDS = 14;
+const BAR_IDS = 20;
 const nextId = () => Number((Rectangle() as View & { __nodeId?: string }).__nodeId?.slice(1));
 function skipIdsTo(target: number): void {
   while (nextId() < target);
@@ -213,9 +219,11 @@ const HIDDEN: Geo = { x0: 0, w: 0, shade: 0, labelX: 0, labelW: 0, label: '' };
 
 /* Every view is a stall when the panel reloads, so nothing here is built from spacer rows. A
    node's padding sits outside what it draws but inside its tap area, hence the wrapper for what
-   can be tapped; the wrapper itself catches nothing. */
+   can be tapped. cmux tracks the pointer over every node, padding included, so a wrapper reaching
+   from the corner to its content would take the hover from all it crosses: the negative padding
+   leaves it no size. */
 const at = (x: () => number, y: number, content: View) =>
-  ZStack({ alignment: 'topLeading' }, [content]).paddingLeading(x).paddingTop(y);
+  ZStack({ alignment: 'topLeading' }, [content]).paddingLeading(x).paddingTop(y).paddingTrailing(-4000).paddingBottom(-4000);
 
 /* Gridlines, once per section: a fixed set of slots whose positions follow the zoom; unused
    slots collapse. */
@@ -227,50 +235,105 @@ function grid(height: number): View[] {
       .marginLeading(() => (i < ticks().length ? tickX(ticks()[i]!) : 0)));
 }
 
-function openJob(j: PanelBar, thread: () => PanelThread): void {
-  if (j.url) openURL(j.url);
-  else openThread(thread());
+/* When a live job ends, as well as we know: "by" its time limit, or "ETA" from an estimate. */
+function clockAt(t: number): string {
+  const d = new Date(t * 1000);
+  const time = `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const today = d.toDateString() === new Date(minute() * 1000).toDateString();
+  if (today) return time;
+  const [day, date, month] = [d.toDateString().slice(0, 3), d.getDate(), d.toDateString().slice(4, 7)];
+  return Math.abs(t - minute()) < 6 * 86400 ? `${day} ${time}` : `${date} ${month}`;
+}
+function etaText(j: PanelBar): string {
+  const t = minute();
+  const limit = j.basis === 'limit';
+  const ends = (end: number) => `${limit ? 'ends by' : 'ETA'} ${clockAt(end)} (in ${ago(end - t)}${limit ? ', time limit' : ''})`;
+  if (j.state === 'running') {
+    if (!j.basis) return 'ETA unknown';
+    return j.end > t ? ends(j.end) : limit ? 'ETA: at its time limit' : `ETA was ${clockAt(j.end)}, running over`;
+  }
+  const runs = j.basis ? `, then ${limit ? 'up to' : 'about'} ${ago(j.duration)}` : '';
+  if (j.start === null) return `start not known yet${runs}`;
+  return (j.start > t ? `starts about ${clockAt(j.start)} (in ${ago(j.start - t)})` : 'due to start') + runs;
 }
 
-function bar(j: PanelBar, geo: () => Geo, thread: () => PanelThread): View[] {
+/* What a job is, shown above it while the pointer is on it. cmux ignores `.help` in JS sidebars and
+   tells JS nothing about hovering: all there is is `showOnHover` inside a view with a
+   `hoverBackground`. So each bar carries its card, in a box as wide as the panel whose padding
+   cancels its size: it moves nothing, and the card stands on the box's floor, however tall its text.
+   The bar's own tap area keeps the card from catching the pointer. `x` is where the bar starts. */
+const CARD_BOX_H = 220;
+function card(j: PanelBar, x: () => number): View {
+  const facts = [j.cluster, j.jobId ? `job ${j.jobId}` : '', j.rows > 1 ? `${j.rows} lanes` : '', j.state, j.note];
+  const width = { minWidth: TRACK - 16, maxWidth: TRACK - 16 };
+  const lines = [Text(j.name).font(11).weight('semibold').color('white').lineLimit(2).frame(width)];
+  if (j.description) lines.push(Text(j.description).font(10).color('white').frame(width));
+  if (j.state === 'running' || j.state === 'queued') lines.push(Text(() => etaText(j)).font(10).weight('medium').color('white').frame(width));
+  lines.push(Text(facts.filter(Boolean).join(' · ')).font(9).color('#B0B0B0').lineLimit(2).frame(width));
+  const box = VStack({ spacing: 0, alignment: 'leading' }, [
+    Spacer({ minLength: 0 }),
+    VStack({ spacing: 2, alignment: 'leading' }, lines).padding(8).background('#262626').cornerRadius(6).borderColor('#7f7f7f80'),
+  ]).frame({ width: TRACK, height: CARD_BOX_H });
+  return ZStack({ alignment: 'topLeading' }, [box])
+    .paddingTop(-CARD_BOX_H - LANE_GAP)
+    .paddingLeading(() => -x())
+    .paddingTrailing(() => x() - TRACK)
+    .showOnHover();
+}
+
+/* A bar, its label and its card: one view spanning bar and label, so both take the hover and tap. */
+function bar(j: PanelBar, geo: () => Geo, thread: () => PanelThread): View {
   const color = colorOf[j.group] ?? '#9AA3B2';
   const tint = color + ({ queued: '1F', running: '40', done: '30', failed: '30' } as const)[j.state];
   const shadeColor = color + (j.state === 'running' ? 'E6' : '66');
-  const barH = j.rows * ROW_H + (j.rows - 1) * LANE_GAP - (ROW_H - BAR_H);
-  const hover = [j.name, j.cluster, j.jobId ? `job ${j.jobId}` : '', j.rows > 1 ? `${j.rows} lanes` : '', j.state, j.note,
-    j.url ? 'click: open in cockpit' : 'click: go to thread'].filter(Boolean).join(' · ');
-  const menu = [
-    Button(j.url ? 'Open in cockpit' : 'No cockpit run', () => j.url && openURL(j.url)),
-    Button('Go to thread', () => openThread(thread())),
-    Button(j.jobId ? `Copy job id ${j.jobId}` : 'No job id', () => j.jobId && clipboard.write(j.jobId)),
+  const height = j.rows * (ROW_H + LANE_GAP) - LANE_GAP;
+  const inset = (ROW_H - BAR_H) / 2;
+  const go = () => openThread(thread(), j.surfaceId);
+  const x = () => (geo().labelW ? Math.min(geo().x0, geo().labelX) : geo().x0);
+  const right = () => Math.max(geo().x0 + geo().w, geo().labelW ? geo().labelX + geo().labelW : 0);
+  const parts = [
+    RoundedRectangle({ cornerRadius: 3 })
+      .fill(tint)
+      .stroke(j.state === 'queued' ? color : 'clear')
+      .strokeWidth(1)
+      .paddingVertical(inset)
+      .frame(() => ({ width: geo().w, height }))
+      .marginLeading(() => geo().x0 - x()),
+    RoundedRectangle({ cornerRadius: 3 })
+      .fill(shadeColor)
+      .paddingVertical(inset)
+      .frame(() => ({ width: geo().shade, height }))
+      .marginLeading(() => geo().x0 - x()),
   ];
-  const shape = at(() => geo().x0, laneY(j.lane) + (ROW_H - BAR_H) / 2,
-    ZStack({ alignment: 'topLeading' }, [
-      RoundedRectangle({ cornerRadius: 3 })
-        .fill(tint)
-        .stroke(j.state === 'queued' ? color : 'clear')
-        .strokeWidth(1)
-        .frame(() => ({ width: geo().w, height: barH })),
-      RoundedRectangle({ cornerRadius: 3 }).fill(shadeColor).frame(() => ({ width: geo().shade, height: barH })),
-    ])
-      .help(hover)
-      .cursor('pointer')
-      .onTap(() => openJob(j, thread))
-      .contextMenu(menu));
-  if (!j.label) return [shape];
-  const text = at(() => geo().labelX, laneY(j.lane),
-    Text(() => geo().label)
+  if (j.label)
+    parts.push(Text(() => geo().label)
       .font(10)
       .color(j.state === 'running' || j.state === 'queued' ? 'primary' : 'secondary')
       .lineLimit(1)
       .truncation('tail')
       .frame(() => ({ width: geo().labelW, height: ROW_H, alignment: 'leading' }))
-      .help(hover)
-      .cursor('pointer')
-      .onTap(() => openJob(j, thread))
-      .contextMenu(menu));
-  return [shape, text];
+      // cmux gives one-line text priority 1, and a ZStack is sized by its highest priority alone:
+      // the bar would be centred as if it were only as big as its label.
+      .layoutPriority(0)
+      .marginLeading(() => (geo().labelW ? geo().labelX - x() : 0)));
+  // A background at rest too: without one, hovering would rebuild what is inside.
+  const whole = ZStack({ alignment: 'topLeading' }, [...parts, card(j, x)])
+    .background('clear')
+    .hoverBackground('#00000001')
+    .frame(() => ({ width: right() - x(), height }))
+    .cursor('pointer')
+    .onTap(go)
+    .contextMenu([
+      Button(j.url ? 'Open in cockpit' : 'No cockpit run', () => j.url && openURL(j.url)),
+      Button('Go to thread', go),
+      Button(j.jobId ? `Copy job id ${j.jobId}` : 'No job id', () => j.jobId && clipboard.write(j.jobId)),
+    ]);
+  return at(x, laneY(j.lane), whole);
 }
+
+/* Bars are built oldest first (for their ids) and then drawn by lane, so that a bar's card, which
+   covers the lanes above it, is drawn over the bars there. Set once the panel is built. */
+const [built, setBuilt] = signal(false);
 
 /* One cluster's lanes, as many as the jobs in range need; only the bars in range are built, but
    each has its slot of ids. Oldest first, so that a new job comes last and moves nothing. */
@@ -279,15 +342,16 @@ function section(sec: PanelSection, lanes: number, thread: () => PanelThread): V
   const order = [...sec.bars].sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity));
   const slot = new Map(order.map((b, i) => [b.bar, i]));
   const bars = computed(() => order.filter(inRange));
+  const drawn = () => (built() ? [...bars()].sort((a, b) => a.lane - b.lane) : bars());
   const geos = computed(() => sectionGeometry(bars(), lanes));
   alignIds(SECTION_IDS);
   const stripes = VStack({ spacing: LANE_GAP }, Array.from({ length: lanes }, () => Rectangle().fill('#7f7f7f10').frame({ width: TRACK, height: ROW_H })));
   const lines = grid(height);
   const first = alignIds(SECTION_IDS);
-  const rows = ForEach({ items: bars, key: (b) => b.bar }, (b) => {
+  const rows = ForEach({ items: drawn, key: (b) => b.bar }, (b) => {
     const j = b();
     skipIdsTo(first + BAR_IDS * slot.get(j.bar)!);
-    return ZStack({ alignment: 'topLeading' }, bar(j, () => geos().get(j.bar) ?? HIDDEN, thread));
+    return bar(j, () => geos().get(j.bar) ?? HIDDEN, thread);
   });
   alignIds(SECTION_IDS);
   return ZStack({ alignment: 'topLeading' }, [stripes, ...lines, rows]).frame({ width: TRACK, height });
@@ -501,6 +565,7 @@ sidebar(() => {
   alignIds(THREAD_IDS);
   const threads = ForEach({ items: shown, key: (t) => t.id }, threadBlock);
   alignIds(THREAD_IDS);
+  setBuilt(true);
   const notices = D.notices.map((n) =>
     Text(() => noticeText(n))
       .font(10)
