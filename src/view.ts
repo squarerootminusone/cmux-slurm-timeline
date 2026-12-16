@@ -137,7 +137,7 @@ const shownJobs = computed(() => shown().flatMap((t) => t.jobs.filter(inRange)))
 // does nothing.
 const THREAD_IDS = 512;
 const SECTION_IDS = 128;
-const BAR_IDS = 20;
+const BAR_IDS = 30;
 const nextId = () => Number((Rectangle() as View & { __nodeId?: string }).__nodeId?.slice(1));
 function skipIdsTo(target: number): void {
   while (nextId() < target);
@@ -235,8 +235,6 @@ function grid(height: number): View[] {
       .marginLeading(() => (i < ticks().length ? tickX(ticks()[i]!) : 0)));
 }
 
-/* When a live job ends, as well as we know: "by" its time limit, or "ETA" from an estimate: the
-   thread's (and when it gave it), cockpit's, or how long jobs like it ran. */
 function clockAt(t: number): string {
   const d = new Date(t * 1000);
   const time = `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -245,24 +243,34 @@ function clockAt(t: number): string {
   const [day, date, month] = [d.toDateString().slice(0, 3), d.getDate(), d.toDateString().slice(4, 7)];
   return Math.abs(t - minute()) < 6 * 86400 ? `${day} ${time}` : `${date} ${month}`;
 }
-function etaText(j: PanelBar): string {
+/* When a job runs, for its card: "15:01 to ~15:46 (in 29 min)", or start + run time while the start is
+   not known, and a small line on what an end still to come rests on: its thread's word and how old
+   that is, jobs like it, cockpit, or only the time limit. */
+const hours = (s: number) => `${+(s / 3600).toFixed(s < 3600 ? 2 : 1)} h`;
+function timesOf(j: PanelBar): [line: string, small: string] {
   const t = minute();
-  const limit = j.basis === 'limit';
-  const from = limit ? ', time limit' : j.basis === 'past' ? ', from past runs' : j.saidAt !== null ? `, as of ${clockAt(j.saidAt)}` : '';
-  const ends = (end: number) => `${limit ? 'ends by' : 'ETA'} ${clockAt(end)} (in ${ago(end - t)}${from})`;
-  if (j.state === 'running') {
-    if (!j.basis) return 'ETA unknown';
-    return j.end > t ? ends(j.end) : limit ? 'ETA: at its time limit' : `ETA was ${clockAt(j.end)}, running over`;
+  if (j.state === 'done' || j.state === 'failed') {
+    const ended = `ended ${ago(t - j.end)} ago`;
+    return j.start !== null && j.start < j.end ? [`${clockAt(j.start)} to ${clockAt(j.end)} (ran ${hours(j.end - j.start)})`, ended] : ['never started', ended];
   }
-  const runs = j.basis ? `, then ${limit ? 'up to' : 'about'} ${ago(j.duration)}${j.basis === 'past' ? ' (from past runs)' : ''}` : '';
-  if (j.start === null) return `start not known yet${runs}`;
-  return (j.start > t ? `starts about ${clockAt(j.start)} (in ${ago(j.start - t)})` : 'due to start') + runs;
+  const from = j.basis === 'limit' ? 'time limit' : j.basis === 'past' ? 'from past runs'
+    : j.basis === null ? 'end not known' : j.saidAt !== null ? `updated ${ago(t - j.saidAt)} ago` : 'cockpit estimate';
+  if (j.start === null) return [j.basis ? `start + ${hours(j.duration)}` : 'not started', from];
+  const queued = j.state === 'queued';
+  const start = queued ? Math.max(j.start, t) : j.start;
+  const starts = !queued ? clockAt(start) : start > t ? `~${clockAt(start)}` : 'now';
+  const small = queued ? `${start > t ? `starts in ${ago(start - t)}` : 'due to start'} · ${from}` : from;
+  if (!j.basis) return [`from ${starts}`, small];
+  const end = queued ? start + j.duration : j.end;
+  const ends = (end > t && j.basis !== 'limit' ? '~' : '') + clockAt(end);
+  return [`${starts} to ${ends} (${end > t ? `in ${ago(end - t)}` : `${ago(t - end)} over`})`, small];
 }
 
 /* What a job is, shown above it while the pointer is on it. cmux ignores `.help` in JS sidebars and
    tells JS nothing about hovering: all there is is `showOnHover` inside a view with a
    `hoverBackground`. So each bar carries its card, in a box as wide as the panel whose padding
    cancels its size: it moves nothing, and the card stands on the box's floor, however tall its text.
+   The times are its last lines, so they are always in the same place above the bar.
    The bar's own tap area keeps the card from catching the pointer. `x` is where the bar starts. */
 const CARD_BOX_H = 220;
 function card(j: PanelBar, x: () => number): View {
@@ -270,8 +278,11 @@ function card(j: PanelBar, x: () => number): View {
   const width = { minWidth: TRACK - 16, maxWidth: TRACK - 16 };
   const lines = [Text(j.name).font(11).weight('semibold').color('white').lineLimit(2).frame(width)];
   if (j.description) lines.push(Text(j.description).font(10).color('white').frame(width));
-  if (j.state === 'running' || j.state === 'queued') lines.push(Text(() => etaText(j)).font(10).weight('medium').color('white').frame(width));
   lines.push(Text(facts.filter(Boolean).join(' · ')).font(9).color('#B0B0B0').lineLimit(2).frame(width));
+  lines.push(VStack({ spacing: 0, alignment: 'leading' }, [
+    Text(() => timesOf(j)[0]).font(13).weight('semibold').color('white').lineLimit(1).frame(width),
+    Text(() => timesOf(j)[1]).font(9).color('#B0B0B0').lineLimit(1).frame(width),
+  ]).paddingTop(4));
   const box = VStack({ spacing: 0, alignment: 'leading' }, [
     Spacer({ minLength: 0 }),
     VStack({ spacing: 2, alignment: 'leading' }, lines).padding(8).background('#262626').cornerRadius(6).borderColor('#7f7f7f80'),
