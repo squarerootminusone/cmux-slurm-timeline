@@ -168,24 +168,3 @@ export function parseBoard(raw: RawBoard, base: string): Board {
   }
   return { entries, all, parents };
 }
-
-/* Resolve a tool call's (target, experiment) the way cockpit does: entry by exact title or
-   unique substring; run by id, exact title/short title, or unique title substring. */
-export function resolveRef(board: Board, target: string | null, experiment: string): CockpitRun | null {
-  const q = (s: string) => s.toLowerCase().trim();
-  let pool = board.all;
-  if (target) {
-    const t = q(target);
-    const exact = board.entries.filter((e) => q(e.title) === t || e.id === target || e.slug === target);
-    const entries = exact.length ? exact : board.entries.filter((e) => q(e.title).includes(t));
-    if (entries.length === 1) pool = pool.filter((r) => r.entryId === entries[0]!.id);
-  }
-  const x = q(experiment);
-  const byId = pool.filter((r) => r.id === experiment || (x.length >= 8 && r.id.startsWith(x)));
-  if (byId.length === 1) return byId[0]!;
-  const exact = pool.filter((r) => q(r.fullTitle) === x || q(r.title) === x);
-  if (exact.length === 1) return exact[0]!;
-  if (exact.length) return null;
-  const sub = pool.filter((r) => q(r.fullTitle).includes(x));
-  return sub.length === 1 ? sub[0]! : null;
-}

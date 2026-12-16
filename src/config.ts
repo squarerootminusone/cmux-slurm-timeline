@@ -3,10 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import type { LaneRule } from './queues.ts';
 
-/* One cluster. `match` patterns are case-insensitive regexes tried against the command that
-   submitted a job, a cockpit run's provider text, or an ssh host. `exec` is how to run a read-only
-   scheduler query there (argv; the query is appended as the last argument). Without `exec`, the
-   poller reuses the plain `ssh … host` prefix of the command that submitted the job, if it had one. */
+/* One cluster. `exec` is how to run a command there (argv; the command is appended as the last
+   argument): cbatch, ccancel and ccontrol go through it and the poller asks the scheduler through it, so a
+   cluster without one cannot be used. `match` patterns are case-insensitive regexes tried against a
+   cockpit run's provider text, to place runs that name no job. */
 export interface ClusterRule {
   name: string;
   match: string[];
@@ -38,10 +38,6 @@ export interface Config {
   lookbackDays: number;
   cockpit: { url: string; tokenFile: string } | null;
   clusters: ClusterRule[];
-  /** Run a wrapper script a transcript submitted through (`/path/cscs.sh 'sbatch …'`) to poll its
-      cluster. Off by default: such a script may do more than pass the query on (sync, deploy),
-      and it would do that on every poll. */
-  trustWrappers: boolean;
   /** Where the panel is written; cmux hot-reloads it. */
   sidebarFile: string;
   cmux: string;
@@ -107,7 +103,6 @@ export function loadConfig(file = CONFIG_FILE): Config {
     queueSeconds: user.queueSeconds ?? 600,
     lookbackDays: user.lookbackDays ?? 7,
     cockpit: user.cockpit ?? null,
-    trustWrappers: user.trustWrappers ?? false,
     // A user rule replaces the default of the same name and is tried first.
     clusters: [...userClusters, ...DEFAULT_CLUSTERS.filter((c) => !named.has(c.name.toLowerCase()))],
     sidebarFile: expandHome(user.sidebarFile ?? '~/.config/cmux/sidebars/jobs.js'),

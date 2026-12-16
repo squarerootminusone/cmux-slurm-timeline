@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build the panel, start the poller under launchd (every 30 s), and show the panel in the
-# right sidebar of the current cmux window. Re-run after pulling changes.
+# Build the panel, put cbatch, cqueue, ccancel and ccontrol on PATH (~/.local/bin), start the poller under launchd
+# (every 30 s), and show the panel in the right sidebar of the current cmux window. Re-run after
+# pulling changes.
 #   scripts/install.sh            install / update
 #   scripts/install.sh --remove   stop the poller and delete the panel
 set -euo pipefail
@@ -15,6 +16,7 @@ NODE="$(command -v node)"
 if [[ "${1:-}" == "--remove" ]]; then
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
   rm -f "$PLIST" "$HOME/.config/cmux/sidebars/jobs.js"
+  for c in cbatch cqueue ccancel ccontrol; do [[ -L "$HOME/.local/bin/$c" ]] && rm -f "$HOME/.local/bin/$c"; done
   echo "Removed the poller and the panel. Config and state stay in ~/.config/cmux-jobs."
   exit 0
 fi
@@ -30,6 +32,10 @@ npm test --silent >/dev/null
 
 mkdir -p "$HOME/.config/cmux-jobs" "$(dirname "$PLIST")"
 [[ -f "$HOME/.config/cmux-jobs/config.json" ]] || cp "$ROOT/config.example.json" "$HOME/.config/cmux-jobs/config.json"
+
+mkdir -p "$HOME/.local/bin"
+for c in cbatch cqueue ccancel ccontrol; do ln -sf "$ROOT/bin/$c" "$HOME/.local/bin/$c"; done
+command -v cbatch >/dev/null || echo "Add ~/.local/bin to PATH so threads can run cbatch."
 
 # One pass in the foreground first, so a broken config shows here and not only in the log.
 "$NODE" "$ROOT/src/poll.ts"

@@ -1,15 +1,14 @@
 import { classify, type ClusterRule } from './config.ts';
 import type { Board, CockpitRun } from './cockpit.ts';
-import { resolveRef } from './cockpit.ts';
 import { pastRun, saidEnd, type SaidEta } from './eta.ts';
+import { jobKey, type Submission } from './ledger.ts';
 import type { SlurmJob } from './slurm.ts';
-import type { CockpitRef, Submission } from './transcripts.ts';
 import type { ClusterQueues } from './queues.ts';
 import type { UsageSpan } from './usage.ts';
 import type { JobState, PanelBar, PanelData, PanelGroup, PanelJob, PanelNotice, PanelThread } from './types.ts';
 import { HISTORY_HOURS } from './zoom.ts';
 
-/* Merge threads, their transcript findings, cockpit runs and scheduler polls into the panel.
+/* Merge threads, the jobs the ledger gives them, cockpit runs and scheduler polls into the panel.
    Pure: every input is passed in, so it is testable without cmux, ssh or the network. */
 
 export interface ClusterPoll {
@@ -28,11 +27,8 @@ export interface ThreadInput {
   workspaceId: string;
   title: string;
   surfaceId: string | null;
-  /** Each with the terminal of the agent it came from, when known. */
-  subs: (Submission & { surfaceId?: string | null })[];
-  refs: (CockpitRef & { surfaceId?: string | null })[];
-  /** Job id → the ETA this thread last gave it. */
-  etas?: Record<string, SaidEta>;
+  /** Its jobs, each with the ETA last given and the terminal that recorded it. */
+  subs: Submission[];
 }
 
 export interface AssembleInput {
@@ -70,25 +66,6 @@ export const FAMILIES = [
    reloads the panel (and resets its zoom). */
 const STEP = 1800;
 const stepped = (t: number) => Math.floor(t / STEP) * STEP;
-const STALE_SECONDS = 86400;
-
-/* Which cluster a submission went to: the command that ran sbatch first, then the ssh host it
-   used, then the wrapper script it went through (where its own ssh lines go, else named after its
-   file, as a host would be), and only then the rest of the command, which may name another
-   cluster it merely copies to. A record from before `via` was kept reads the command first. */
-export function clusterOfSub(s: Submission, rules: ClusterRule[]): string {
-  if (s.cluster) return s.cluster;
-  const target = s.target ? classify(s.target, rules) : null;
-  if (target) return target;
-  const host = s.ssh?.at(-1) ?? null;
-  if (host) return classify(host, rules) ?? host.replace(/^.*@/, '');
-  if (s.wrapper) {
-    const named = s.wrapper.split('/').pop()!.replace(/\.sh$/, '');
-    if (s.via === undefined) return classify(s.cmd, rules) ?? named;
-    return (s.via ? classify(s.via, rules) : null) ?? named;
-  }
-  return classify(s.cmd, rules) ?? 'unknown';
-}
 
 export function clusterOfRun(r: CockpitRun, rules: ClusterRule[]): string | null {
   return classify(r.where, rules) ?? (r.podName ? classify(r.podName, rules) : null);
@@ -104,19 +81,20 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
   const { now, rules } = inp;
   const jobOf = (cluster: string, id: string): SlurmJob | null => inp.polls[cluster]?.jobs[id] ?? null;
 
-  // A cockpit run belongs to the thread that touched it last.
-  const owner = new Map<string, { thread: string; surfaceId: string | null; at: number }>();
+  // A cockpit run whose notes name a job belongs to that job's thread.
+  const owner = new Map<string, { thread: string; surfaceId: string | null }>();
   const runs = new Map<string, CockpitRun>();
-  if (inp.board) {
-    for (const t of inp.threads) {
-      for (const ref of t.refs) {
-        const r = resolveRef(inp.board, ref.target, ref.experiment);
-        if (!r || inp.board.parents.has(r.id) || !runState(r)) continue;
-        runs.set(r.id, r);
-        const o = owner.get(r.id);
-        if (!o || ref.at > o.at) owner.set(r.id, { thread: t.workspaceId, surfaceId: ref.surfaceId ?? null, at: ref.at });
-      }
-    }
+  const jobThread = new Map<string, { thread: string; surfaceId: string | null; cluster: string }[]>();
+  for (const t of inp.threads)
+    for (const s of t.subs) jobThread.set(s.jobId, [...(jobThread.get(s.jobId) ?? []), { thread: t.workspaceId, surfaceId: s.surfaceId, cluster: s.cluster }]);
+  for (const r of inp.board?.all ?? []) {
+    if (!r.jobId || inp.board!.parents.has(r.id) || !runState(r)) continue;
+    const c = clusterOfRun(r, rules);
+    const ts = (jobThread.get(r.jobId) ?? []).filter((x) => !c || x.cluster === c);
+    // Two records of one job (they should not happen): the first thread's.
+    if (!ts.length) continue;
+    runs.set(r.id, r);
+    owner.set(r.id, { thread: ts[0]!.thread, surfaceId: ts[0]!.surfaceId });
   }
 
   // A Slurm job is described by, and links to, the cockpit run whose notes name it (the newest, if several do).
@@ -124,46 +102,15 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
   for (const r of inp.board?.all ?? [])
     if (r.jobId && (runByJob.get(r.jobId)?.runningSince ?? -1) < (r.runningSince ?? 0)) runByJob.set(r.jobId, r);
 
-  // A job may be checked on, and given a new ETA, from another thread than its own. An ETA line names
-  // no cluster: it is the job of that id the thread submitted, else the only tracked job of that id.
-  const clustersOf = new Map<string, Set<string>>();
-  const track = (id: string, c: string | null) => {
-    if (c && c !== 'unknown') clustersOf.set(id, (clustersOf.get(id) ?? new Set()).add(c));
-  };
-  for (const t of inp.threads) for (const s of t.subs) track(s.jobId, clusterOfSub(s, rules));
-  for (const r of runs.values()) if (r.jobId) track(r.jobId, clusterOfRun(r, rules));
   const etas = new Map<string, SaidEta>();
-  for (const t of inp.threads) {
-    const mine = new Map(t.subs.map((s) => [s.jobId, clusterOfSub(s, rules)]));
-    for (const [id, e] of Object.entries(t.etas ?? {})) {
-      const own = mine.get(id);
-      const cs = own && own !== 'unknown' ? [own] : [...(clustersOf.get(id) ?? [])];
-      if (cs.length !== 1) continue;
-      const key = `${cs[0]}#${id}`;
-      if (e.at > (etas.get(key)?.at ?? -1)) etas.set(key, e);
-    }
-  }
+  for (const t of inp.threads) for (const s of t.subs) if (s.eta) etas.set(jobKey(s.cluster, s.jobId), s.eta);
   const runsIn = new Map<string, number>();
   for (const r of runs.values()) if (r.jobId) runsIn.set(`${clusterOfRun(r, rules)}#${r.jobId}`, (runsIn.get(`${clusterOfRun(r, rules)}#${r.jobId}`) ?? 0) + 1);
-  // Runs the board says are running that nobody has heard from: listed once, not drawn.
-  const stale: PanelNotice[] = [];
 
   const threads: PanelThread[] = [];
   for (const t of inp.threads) {
-    // A job with no run of its own links to the idea this thread touched last.
-    let ideaUrl: string | null = null;
-    let ideaAt = -1;
-    if (inp.board)
-      for (const ref of t.refs) {
-        if (ref.at <= ideaAt) continue;
-        const r = resolveRef(inp.board, ref.target, ref.experiment);
-        if (r) [ideaUrl, ideaAt] = [r.url.split('?')[0]!, ref.at];
-      }
     const subByJob = new Map<string, { sub: ThreadInput['subs'][number]; cluster: string }>();
-    for (const s of t.subs) {
-      const cluster = clusterOfSub(s, rules);
-      if (cluster !== 'unknown') subByJob.set(s.jobId, { sub: s, cluster });
-    }
+    for (const s of t.subs) subByJob.set(s.jobId, { sub: s, cluster: s.cluster });
 
     // Allocations: every Slurm job this thread submitted, plus those its cockpit runs live in.
     const allocs = new Map<string, { job: PanelJob; gpus: number }>();
@@ -174,9 +121,10 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
       if (!j && !sub) return;
       const run = runByJob.get(jobId);
       const job = slurmJob(cluster, jobId, j, sub, inp.polls[cluster], now, {
-        description: run?.description || sub?.description || '',
+        // What the thread said it is for, else its cockpit run's description.
+        description: sub?.description || run?.description || '',
         surfaceId: sub?.surfaceId ?? null,
-        url: run?.url ?? ideaUrl,
+        url: run?.url ?? null,
       });
       if (!job) return;
       const said = etas.get(`${cluster}#${jobId}`);
@@ -219,7 +167,7 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
         key: `cockpit:${r.id}`, name: r.title, cluster, group: groupKey(cluster, r.jobId, r.podName),
         state, start, last, end: start === null ? 0 : end, duration, jobId: r.jobId, note,
         basis: r.estimateMin || measured ? 'estimate' : null, saidAt: null,
-        description: r.description || viaSub?.sub.description || '',
+        description: viaSub?.sub.description || r.description || '',
         surfaceId: owner.get(r.id)!.surfaceId, url: r.url,
       };
       // The job's ETA is its run's too when it holds just this one; progress measured since outranks it.
@@ -227,13 +175,6 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
       const said = r.jobId && runsIn.get(`${clusterOfRun(r, rules)}#${r.jobId}`) === 1 ? etas.get(`${cluster}#${r.jobId}`) : undefined;
       // Slurm ends the run with its allocation, which may have started well before it.
       if (said && said.at >= measuredAt) applySaid(job, said, alloc?.limit ?? null, alloc?.start != null && alloc.limit ? alloc.start + alloc.limit : null);
-      // No allocation to ask, past its end, and no word for a day: the board was not updated.
-      const heard = Math.max(since ?? 0, (r.updatedAt ?? 0) / 1000);
-      if (state === 'running' && !r.jobId && job.end < now && heard < now - STALE_SECONDS) {
-        const day = new Date(heard * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
-        stale.push({ cluster: 'cockpit', level: 'info', text: `"${r.title}" is marked running, no news since ${day}` });
-        continue;
-      }
       runJobs.push({ lane: r.lane, job, measured: measuredAt });
     }
 
@@ -358,7 +299,7 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
     queues: Object.fromEntries(Object.entries(inp.queues ?? {}).sort(([a], [b]) => a.localeCompare(b))
       .flatMap(([c, q]) => ((q.okAt && q.lanes.length) || (q.error && allBars.some((b) => b.cluster === c))
         ? [[c, { okAt: q.okAt, error: q.error, lanes: q.lanes }]] : []))),
-    notices: [...inp.notices, ...stale],
+    notices: inp.notices,
     colors,
   };
 }
@@ -503,7 +444,7 @@ function slurmJob(cluster: string, jobId: string, j: SlurmJob | null, sub: Submi
     end = sub.at + duration;
     note = poll?.error ? 'not polled: cluster unreachable' : 'not polled yet';
   }
-  const name = (j?.name && j.name !== 'batch' ? j.name : sub?.name ?? `job ${jobId}`) + (j && j.tasks > 1 ? ` ×${j.tasks}` : '');
+  const name = (j?.name && j.name !== 'batch' ? j.name : sub?.name || `job ${jobId}`) + (j && j.tasks > 1 ? ` ×${j.tasks}` : '');
   return { key: `slurm:${cluster}:${jobId}`, name, cluster, group: groupKey(cluster, jobId, null), state, start, last, end, duration, basis, saidAt: null, jobId, note, ...about };
 }
 

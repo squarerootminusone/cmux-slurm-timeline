@@ -1,0 +1,4 @@
+#!/bin/sh
+# cbatch, cqueue, ccancel, ccontrol (links to this file): Slurm for threads in cmux (src/cli.ts).
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+exec node --no-warnings "$here/../src/cli.ts" "$(basename "$0")" "$@"

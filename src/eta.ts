@@ -1,10 +1,7 @@
 import type { SlurmJob } from './slurm.ts';
 
-/* When a job will end, as its thread says it or as earlier jobs like it ran.
-
-   Threads are asked (in CLAUDE.md / AGENTS.md, and by scripts/eta-hook.sh after a submission) to
-   write one line per job, which you read in the thread and the poller reads here:
-     ETA 4208449: ~25 min run, done ~16:40 (from the last run) */
+/* When a job will end: as the thread said through `cbatch … --eta` or `ccontrol update … --eta` (src/cli.ts), or as earlier
+   jobs like it ran. */
 
 export interface SaidEta {
   /** When it was said, epoch seconds. */
@@ -43,40 +40,19 @@ function clock(at: number, hours: number, minutes: number, day: string | undefin
   return Math.floor(d.getTime() / 1000);
 }
 
-// Ids are whole digit runs, or ranges of them (296150–296154), with a separator between them: a line
-// with no colon must fail fast. What they are may follow in brackets before the colon.
-const ID = String.raw`#?\d{3,}(?!\d)(?:\s*[-–]\s*#?\d{3,}(?!\d))?`;
-const LINE = new RegExp(
-  String.raw`^[\s>*_\`-]*ETA[\s*_\`]+(?:jobs?\s+)?(${ID}(?:[\s,&*_\`]+(?:and\s+)?${ID})*)[\s*_\`]*(?:\([^()\n]{0,200}\)[\s*_\`]*)?:[\s*_\`]*(.+)$`, 'gim');
-const MAX_RANGE = 200;
-
-/** The ids of "296139, 296150–296154": each one of a range, unless it is implausibly long. */
-function idsOf(list: string): string[] {
-  const ids: string[] = [];
-  for (const m of list.matchAll(/(\d{3,})(?:\s*[-–]\s*#?(\d{3,}))?/g)) {
-    const [a, b] = [Number(m[1]), Number(m[2] ?? m[1])];
-    if (b > a && b - a <= MAX_RANGE && m[1]!.length === m[2]!.length) for (let i = a; i <= b; i++) ids.push(String(i));
-    else ids.push(m[1]!, ...(m[2] ? [m[2]] : []));
-  }
-  return ids;
-}
-const RUN = new RegExp(String.raw`((?:${DURATION}[\s,]*(?:and\s+)?)+)\s*(?:run\b|total\b)`, 'i');
 const DONE = new RegExp(
-  String.raw`\bdone\b[^\d\n(]{0,12}?(?:(sun|mon|tue|wed|thu|fri|sat)[a-z]*\s+)?(\d{1,2}\s+(?:${MONTHS.join('|')})[a-z]*\s+)?(\d{1,2}):(\d{2})\b`, 'i');
+  String.raw`(?:^|[\s,(])(?:(sun|mon|tue|wed|thu|fri|sat)[a-z]*\s+)?(\d{1,2}\s+(?:${MONTHS.join('|')})[a-z]*\s+)?(\d{1,2}):(\d{2})\b`, 'i');
 
-/** The ETA lines in what an agent wrote, by job id. A line with neither a run time nor an end is not one. */
-export function etasIn(text: string, at: number): Record<string, SaidEta> {
-  const out: Record<string, SaidEta> = {};
-  for (const m of text.matchAll(LINE)) {
-    // The basis in brackets may name other runs' times: "(the last run took 3 h total)".
-    const rest = m[2]!.split('(')[0]!;
-    const run = seconds(RUN.exec(rest)?.[1] ?? '') || undefined;
-    const t = DONE.exec(rest);
-    const done = t ? clock(at, Number(t[3]), Number(t[4]), t[1], t[2]) : undefined;
-    if (run === undefined && done === undefined) continue;
-    for (const id of idsOf(m[1]!)) out[id] = { at, ...(run !== undefined && { run }), ...(done !== undefined && { done }) };
-  }
-  return out;
+/** An ETA as given to `--eta`: a run time ("25m", "1h20m", "2 h"), an end on this Mac's clock
+    ("16:40", "done Thu 02:10"), or both ("25m, done 16:40"). Null if it is neither. */
+export function parseEta(text: string, at: number): SaidEta | null {
+  const t = DONE.exec(text);
+  const done = t ? clock(at, Number(t[3]), Number(t[4]), t[1], t[2]) : undefined;
+  // The clock time is not a duration: "16:40" has no unit, but "done 16:40 (1h)" would.
+  const rest = t ? text.slice(0, t.index) + text.slice(t.index + t[0].length) : text;
+  const run = seconds((rest.match(new RegExp(DURATION, 'gi')) ?? []).join(' ').replace(/[a-z]+/gi, (u) => u[0]!.toLowerCase())) || undefined;
+  if (run === undefined && done === undefined) return null;
+  return { at, ...(run !== undefined && { run }), ...(done !== undefined && { done }) };
 }
 
 /** When a job that started at `start` ends, by what was said. Said before it started, only the run
