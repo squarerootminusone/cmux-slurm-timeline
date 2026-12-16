@@ -10,6 +10,7 @@ import type { SaidEta } from './eta.ts';
 import { appendHistory } from './history.ts';
 import { pollQueues, type ClusterQueues } from './queues.ts';
 import { pollSlurm, run } from './slurm.ts';
+import { attribute, pollRoster, scriptOf, type Attribution, type ClusterRoster, type ThreadCmds } from './roster.ts';
 import { scanTranscript, type Submission, type TranscriptState } from './transcripts.ts';
 import type { PanelData, PanelNotice } from './types.ts';
 
@@ -34,6 +35,11 @@ interface State {
   writtenEnds: Record<string, number>;
   /** Per cluster: queue lanes (wait estimate, running vs cap). */
   queues: Record<string, ClusterQueues>;
+  /** Per cluster: every job of yours there in the lookback, from its accounting (src/roster.ts). */
+  rosters: Record<string, ClusterRoster>;
+  /** `${cluster}#${id}` → the workspace a job no transcript printed was tied to, and how: kept, as
+      the commands that tied it are kept a day only. */
+  ties?: Record<string, Omit<Attribution, 'thread'> & { ws: string }>;
   /** After a re-read (STATE_VERSION bump): per transcript, the submissions no cluster had rejected
       as unknown, merged back in once that transcript is read again. A re-read cannot find some
       of them (ids read from a background task's output file, deleted since). */
@@ -45,11 +51,11 @@ interface State {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VIEW = path.join(HERE, '..', 'dist', 'view.js');
 
-const STATE_VERSION = 17;
+const STATE_VERSION = 18;
 
 function loadState(): State {
   const fresh: State = {
-    version: STATE_VERSION, transcripts: {}, polls: {}, adopted: {}, colors: {}, queues: {},
+    version: STATE_VERSION, transcripts: {}, polls: {}, adopted: {}, colors: {}, queues: {}, rosters: {},
     written: '', writtenAt: 0, writtenView: '', writtenJobs: {}, writtenNotices: '', writtenEnds: {}, dueSince: null,
   };
   try {
@@ -110,6 +116,111 @@ function latestEtas(all: Record<string, SaidEta>[]): Record<string, SaidEta> {
   return out;
 }
 
+export const OTHER_THREAD = 'other';
+const ROSTER_RETRY_SECONDS = 900;
+
+/* `<session>.jsonl` → `<session>/subagents/agent-*.jsonl` written in the last week. */
+export function subagentsOf(transcript: string): string[] {
+  const dir = path.join(transcript.replace(/\.jsonl$/, ''), 'subagents');
+  try {
+    const week = Date.now() - 7 * 86400_000;
+    return fs.readdirSync(dir).filter((n) => /^agent-[\w-]+\.jsonl$/.test(n)).map((n) => path.join(dir, n)).filter((p) => fs.statSync(p).mtimeMs > week);
+  } catch {
+    return [];
+  }
+}
+
+/* Each open thread's commands that may have reached a cluster, with the terminal that ran them;
+   one still running (a submit and then a wait loop) up to now. */
+const cmdsOf = (state: State, open: Awaited<ReturnType<typeof openThreads>>, threads: ThreadInput[], now: number): ThreadCmds[] =>
+  open.map((t, i) => ({
+    surfaceId: threads[i]!.surfaceId,
+    cmds: t.transcripts.flatMap((f) => [...(state.transcripts[f]?.cmds ?? []), ...Object.values(state.transcripts[f]?.running ?? {}).map((c) => ({ ...c, end: now }))]
+      .map((c) => ({ ...c, surfaceId: t.surfaces[f] ?? null }))),
+  }));
+
+/* Ask each reachable cluster for your jobs, every pollSeconds and at once after a thread ran sbatch:
+   alongside the pass's other queries (a cluster that does not answer must not hold the panel up),
+   so the answer is used from the next pass on. */
+function pollRosters(cfg: Config, state: State, threads: ThreadInput[], open: Awaited<ReturnType<typeof openThreads>>, now: number): Promise<unknown> {
+  const lookback = now - cfg.lookbackDays * 86400;
+  const rosters = (state.rosters ??= {});
+  const subsOf = new Map<string, Submission[]>();
+  for (const t of threads) for (const s of t.subs) {
+    const c = clusterOfSub(s, cfg.clusters);
+    if (c !== 'unknown') subsOf.set(c, [...(subsOf.get(c) ?? []), s]);
+  }
+  const clusters = new Set([...cfg.clusters.filter((c) => c.exec?.length).map((c) => c.name), ...subsOf.keys()]);
+  for (const c of Object.keys(rosters)) if (!clusters.has(c)) delete rosters[c];
+  const cmds = cmdsOf(state, open, threads, now);
+  // Finished since the last answer, or started since (one still running counts up to now).
+  const ranSbatch = (since: number) =>
+    cmds.some((t) => t.cmds.some((c) => (c.end < now ? c.end : c.start) > since && /\bsbatch\b/.test(c.text))) || threads.some((t) => t.subs.some((s) => s.at > since));
+  return Promise.all([...clusters].map(async (cluster) => {
+    const r = (rosters[cluster] ??= { at: 0, okAt: null, error: null, jobs: {} });
+    const rule = cfg.clusters.find((c) => c.name === cluster);
+    // A cluster that did not answer is asked again after a quarter of an hour, or a renewed certificate.
+    const due = r.error ? now - r.at >= ROSTER_RETRY_SECONDS || changedAt(rule?.certFile) >= r.at : now - r.at >= cfg.pollSeconds || (r.okAt !== null && ranSbatch(r.at));
+    if (!due) return;
+    const exec = rule?.exec?.length ? rule.exec.map(expandHome) : execFor(cfg, cluster, subsOf.get(cluster) ?? []);
+    if (!exec) return;
+    r.at = now;
+    const res = await pollRoster(exec, r.okAt === null ? now - lookback : now - r.okAt + 600);
+    if ('error' in res) {
+      r.error = res.error;
+      return;
+    }
+    // Merged in: a job that ended long ago is no longer reported, and keeps its last word.
+    for (const [id, j] of res) r.jobs[id] = j;
+    for (const [id, j] of Object.entries(r.jobs)) if (j.submit < lookback && !res.has(id)) delete r.jobs[id];
+    Object.assign(r, { okAt: now, error: null });
+  }));
+}
+
+/* Put each job of the clusters' lists that no transcript printed with the thread most likely to
+   have submitted it (src/roster.ts), and the rest that are live or recent under "Other jobs". */
+function addRosterJobs(cfg: Config, state: State, threads: ThreadInput[], open: Awaited<ReturnType<typeof openThreads>>, now: number): void {
+  const lookback = now - cfg.lookbackDays * 86400;
+  const rosters = state.rosters ?? {};
+  const ties = (state.ties ??= {});
+  const live = Object.fromEntries(Object.entries(rosters).filter(([, r]) => r.okAt !== null).map(([c, r]) => [c, r.jobs]));
+  const index = new Map(threads.map((t, i) => [t.workspaceId, i]));
+  // Printed in a transcript, or tied on an earlier pass (the commands that tied it may be gone).
+  const owned = new Map<string, number>();
+  threads.forEach((t, i) => { for (const s of t.subs) owned.set(`${clusterOfSub(s, cfg.clusters)}#${s.jobId}`, i); });
+  const printed = new Set(owned.keys());
+  for (const [key, t] of Object.entries(ties)) {
+    const [cluster, id] = key.split('#') as [string, string];
+    // Gone from the cluster's list (past the lookback), or now printed: forgotten.
+    if (!live[cluster]?.[id] || printed.has(key)) delete ties[key];
+    else if (index.has(t.ws)) owned.set(key, index.get(t.ws)!);
+  }
+  for (const [key, a] of attribute(live, owned, cmdsOf(state, open, threads, now), cfg.clusters)) {
+    const { thread, ...tie } = a;
+    ties[key] = { ...tie, ws: threads[thread]!.workspaceId };
+  }
+  const others: Submission[] = [];
+  for (const [cluster, jobs] of Object.entries(live))
+    for (const j of Object.values(jobs)) {
+      const key = `${cluster}#${j.id}`;
+      if (printed.has(key) || j.submit < lookback) continue;
+      const t = ties[key];
+      const at = t ? index.get(t.ws) : undefined;
+      const sub: Submission & { surfaceId?: string | null } = {
+        jobId: j.id, at: j.submit, cmd: j.line, name: j.name, ssh: null, wrapper: null, via: null, target: '', cluster, how: at !== undefined ? t!.how : 'none',
+        description: at === undefined ? `No open thread submitted it${scriptOf(j.line) ? `: ${scriptOf(j.line)}` : ''} in ${j.wd.replace(/\/+$/, '').split('/').slice(-2).join('/')}`
+          : t!.how === 'time' ? t!.description
+          : t!.how === 'dependency' ? `Runs after job ${t!.from}`
+          : `Probably this thread's: same script and folder as its job ${t!.from}`,
+        surfaceId: t?.surfaceId ?? null,
+      };
+      if (at !== undefined) threads[at]!.subs.push(sub);
+      else if (j.state === 'queued' || j.state === 'running' || (j.end ?? 0) >= now - cfg.recent * 3600) others.push(sub);
+    }
+  // A cluster that does not answer says so through its job poll, when a thread has jobs there.
+  if (others.length) threads.push({ workspaceId: OTHER_THREAD, title: 'Other jobs', surfaceId: null, subs: others, refs: [] });
+}
+
 const CERT_TEXT = 'ssh certificate expires';
 
 /** When a certificate file last changed (epoch seconds), 0 if it is not there. */
@@ -134,6 +245,13 @@ async function certNotice(cluster: string, file: string, now: number): Promise<P
 export async function pass(cfg: Config, state: State, now = Math.floor(Date.now() / 1000)): Promise<PanelData> {
   const notices: PanelNotice[] = [];
   const open = await openThreads(cfg.cmux);
+  // A thread's subagents keep transcripts of their own beside it: their jobs are the thread's.
+  for (const t of open)
+    for (const f of [...t.transcripts])
+      for (const a of subagentsOf(f)) if (!t.transcripts.includes(a)) {
+        t.transcripts.push(a);
+        t.surfaces[a] = t.surfaces[f] ?? null;
+      }
 
   // Transcripts: read only what was appended; forget files no open thread uses.
   const live = new Set(open.flatMap((t) => t.transcripts));
@@ -160,6 +278,9 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
     refs: t.transcripts.flatMap((f) => (state.transcripts[f]?.refs ?? []).map((r) => ({ ...r, surfaceId: t.surfaces[f] }))),
     etas: latestEtas(t.transcripts.map((f) => state.transcripts[f]?.etas ?? {})),
   }));
+
+  const rosterPolls = pollRosters(cfg, state, threads, open, now);
+  addRosterJobs(cfg, state, threads, open, now);
 
   let board: Board | null = null;
   if (cfg.cockpit) {
@@ -233,6 +354,7 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
   });
 
   await Promise.all([
+    rosterPolls,
     ...queueProbes,
     ...[...wanted].map(async ([cluster, w]) => {
       const prev = state.polls[cluster] ?? { at: 0, okAt: null, error: null, jobs: {} };

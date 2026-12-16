@@ -77,6 +77,7 @@ const STALE_SECONDS = 86400;
    file, as a host would be), and only then the rest of the command, which may name another
    cluster it merely copies to. A record from before `via` was kept reads the command first. */
 export function clusterOfSub(s: Submission, rules: ClusterRule[]): string {
+  if (s.cluster) return s.cluster;
   const target = s.target ? classify(s.target, rules) : null;
   if (target) return target;
   const host = s.ssh?.at(-1) ?? null;

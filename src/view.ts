@@ -31,6 +31,7 @@ const minute = computed(() => Math.floor(now() / 60) * 60);
 
 // ---------------------------------------------------------------------------
 // Threads: only those whose workspace is open, titled and ordered as in cmux.
+const OTHER = 'other';
 type LiveWs = { title: string; index: number; agentSurface: string | null; surfaces: string[] };
 const live = computed(() => {
   const m = new Map<string, LiveWs>();
@@ -47,16 +48,18 @@ const open = computed(() => {
   const ws = live();
   // Without a workspace list (it should always be there) show everything rather than nothing.
   if (!ws.size) return D.threads;
+  // "Other jobs" (src/poll.ts) has no workspace: it goes last.
   return D.threads
-    .filter((t) => ws.has(t.id))
-    .map((t) => ({ ...t, title: ws.get(t.id)!.title || t.title }))
-    .sort((a, b) => ws.get(a.id)!.index - ws.get(b.id)!.index);
+    .filter((t) => ws.has(t.id) || t.id === OTHER)
+    .map((t) => ({ ...t, title: ws.get(t.id)?.title || t.title }))
+    .sort((a, b) => (ws.get(a.id)?.index ?? Infinity) - (ws.get(b.id)?.index ?? Infinity));
 });
 const openBars = computed(() => open().flatMap((t) => t.sections.flatMap((s) => s.bars)));
 
 /* Select the workspace and focus its agent: `own` (the one that submitted a job) if it still runs
    there, else the workspace's. */
 function openThread(t: PanelThread, own: string | null = null): void {
+  if (t.id === OTHER) return;
   cmux('workspace.select', { workspace_id: t.id });
   const ws = live().get(t.id);
   const surface = ws?.surfaces.find((s) => s.toUpperCase() === own) ?? ws?.agentSurface ?? own ?? t.surfaceId;

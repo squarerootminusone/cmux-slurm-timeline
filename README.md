@@ -20,6 +20,11 @@ Hover a job to see what it is for; click it to go to the Claude thread that subm
   `~/.config/cmux-jobs/config.json`. Wrapper scripts are not run to poll unless `"trustWrappers": true`.
   A thread's own script that runs sbatch (`damping/lyra/train.sh …`) counts too, its cluster read from
   the script's ssh lines; so does a long result Claude Code saved to a file.
+- Each cluster's own list of your jobs (`sacct`: submit time, folder, sbatch line) covers the rest. A job
+  no transcript printed goes to the thread it waits on (`--dependency`), else the thread whose command
+  was running when it was submitted and names it (its script or name) or runs sbatch, else the thread
+  whose last job used the same script in the same folder ("probably", in its card). The rest, if live or
+  recent, are under "Other jobs". Measured on a week of 1,181 jobs: none of the 482 hidden owners wrong.
 - It asks each cluster about those ids over ssh with `sacct` and `squeue` (read-only). Jobs that
   wait on one of yours (`afterok:N`) join the same thread.
 - A job's ETA is what its thread last said on a line of its own (`ETA 4208449: ~25 min run, done ~16:40`),

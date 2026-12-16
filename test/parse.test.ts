@@ -4,6 +4,7 @@ import { assemble, FAMILIES, pack } from '../src/assemble.ts';
 import type { PanelJob, PanelSection } from '../src/types.ts';
 import { certCleared, idleFromIoreg, shouldWrite } from '../src/poll.ts';
 import { etasIn, pastRun, saidEnd } from '../src/eta.ts';
+import { attribute, parseRoster, scriptOf, type RosterJob } from '../src/roster.ts';
 import { fetchBoard, parseBoard, resolveRef } from '../src/cockpit.ts';
 import { classify, DEFAULT_CLUSTERS, loadConfig, type ClusterRule } from '../src/config.ts';
 import { threadsFromSessions } from '../src/cmux.ts';
@@ -830,4 +831,72 @@ test('a script of the thread that submits, called directly, by a variable, or in
 test('an echo with escaped quotes inside a quoted remote command', () => {
   const cmd = 'cscs.sh "cd x; echo \\"start\\"; J=\\$(sbatch --parsable a.sbatch | tail -1); echo \\"job \\$J\\"; squeue -j \\$J" 2>&1 | grep -v X';
   assert.deepEqual(jobIdsIn(cmd, 'start\njob 283912\nPENDING 0:00\n'), ['283912']);
+});
+
+test('roster: one row per job, array tasks folded, the sbatch line may hold the delimiter', () => {
+  const out = 'junk\n@@cmux-jobs-roster@@\n'
+    + '4209337|o-abscheck5|1797434944|COMPLETED|1797435283|/scratch/p2p|sbatch --parsable abscheck5.sbatch\n'
+    + '296001_1|arr|1797432000|COMPLETED|1797433000|/s|sbatch --array=1-3 a.sbatch\n'
+    + '296001_2|arr|1797432000|RUNNING|Unknown|/s|sbatch --array=1-3 a.sbatch\n'
+    + '296002|wrap|1797432100|PENDING|Unknown|/s|sbatch --wrap=a | b\n';
+  const r = parseRoster(out);
+  assert.deepEqual([...r.keys()], ['4209337', '296001', '296002']);
+  assert.equal(r.get('296001')!.state, 'running');
+  assert.equal(r.get('296002')!.line, 'sbatch --wrap=a | b');
+  assert.equal(r.get('4209337')!.end, 1797435283);
+  assert.equal(scriptOf(r.get('4209337')!.line), 'abscheck5.sbatch');
+});
+
+test('attribution: dependency, the command running at submit time, then the same script and folder', () => {
+  const job = (id: string, submit: number, line: string, name = 'j', wd = '/s/run'): RosterJob => ({ id, name, submit, state: 'running', end: null, wd, line });
+  const cmd = (start: number, end: number, text: string, description?: string) => ({ start, end, text, description });
+  const rosters = {
+    CSCS: {
+      '1': job('1', 1000, 'sbatch --parsable a.sbatch'),
+      '2': job('2', 1100, 'sbatch --parsable --dependency=afterok:1 b.sbatch'),
+      '3': job('3', 2005, 'sbatch --parsable vs.sbatch grab', 'nabla-vs'),
+      '4': job('4', 3000, 'sbatch --parsable c.sbatch'),
+      '5': job('5', 3005, 'sbatch --parsable vs.sbatch grab2', 'nabla-vs'),
+      '6': job('6', 5000, 'sbatch --parsable d.sbatch'),
+      '7': job('7', 9e9, 'sbatch --parsable vs.sbatch late', 'nabla-vs'),
+    },
+    Lyra: { '9': job('9', 2006, 'sbatch toy.sbatch', 'toy-smoke') },
+  };
+  const threads = [
+    { surfaceId: 'A', cmds: [cmd(2000, 2010, `cscs.sh "cd /s/run; sbatch --parsable vs.sbatch grab"`, 'Submit the grab run')] },
+    { surfaceId: 'B', cmds: [cmd(2990, 3010, `cscs.sh "sbatch --parsable $1"`), cmd(4990, 5010, `cscs.sh "sbatch --parsable $1"`)] },
+    { surfaceId: 'C', cmds: [cmd(2995, 3010, `cscs.sh "sbatch --parsable $S"`), cmd(4995, 5005, `cscs.sh "squeue; sbatch --parsable other.sbatch"`)] },
+  ];
+  const got = attribute(rosters, new Map([['CSCS#1', 1]]), threads, DEFAULT_CLUSTERS);
+  const how = (k: string) => (got.get(k) ? `${got.get(k)!.thread} ${got.get(k)!.how}` : null);
+  assert.equal(how('CSCS#2'), '1 dependency');
+  assert.equal(how('CSCS#3'), '0 time');
+  assert.equal(got.get('CSCS#3')!.description, 'Submit the grab run');
+  assert.equal(how('CSCS#4'), null, 'two threads ran a bare sbatch then: no telling which');
+  assert.equal(how('CSCS#5'), '0 script', 'same script and folder as job 3, a minute later');
+  assert.equal(how('CSCS#6'), '1 time', 'the other thread sbatched another script by name');
+  assert.equal(how('CSCS#7'), null, 'too long after the last of that script');
+  assert.equal(how('Lyra#9'), null, 'a command that went to CSCS did not submit to Lyra');
+});
+
+test('commands that may reach a cluster are kept with when they ran; background ones are not', () => {
+  const rows = [
+    { type: 'assistant', timestamp: '2026-12-16T15:00:00Z', message: { content: [{ type: 'tool_use', id: 'a', name: 'Bash', input: { command: 'cscs.sh "squeue"', description: 'Check the queue' } }] } },
+    { type: 'user', timestamp: '2026-12-16T15:00:20Z', message: { content: [{ type: 'tool_result', tool_use_id: 'a', content: 'JOBID' }] } },
+    { type: 'assistant', timestamp: '2026-12-16T15:01:00Z', message: { content: [{ type: 'tool_use', id: 'b', name: 'Bash', input: { command: 'ls' } }] } },
+    { type: 'user', timestamp: '2026-12-16T15:01:01Z', message: { content: [{ type: 'tool_result', tool_use_id: 'b', content: 'x' }] } },
+    { type: 'assistant', timestamp: '2026-12-16T15:02:00Z', message: { content: [{ type: 'tool_use', id: 'c', name: 'Bash', input: { command: 'ssh h sleep 600', run_in_background: true } }] } },
+    { type: 'assistant', timestamp: '2026-12-16T15:03:00Z', message: { content: [{ type: 'tool_use', id: 'd', name: 'Bash', input: { command: 'ssh h "until x; do sleep 9; done"' } }] } },
+    { type: 'user', timestamp: '2026-12-16T15:03:05Z', message: { content: [{ type: 'tool_result', tool_use_id: 'd', content: 'Command was moved to the background (ID: z). Output is being written to: /tmp/z.output' }] } },
+    { type: 'event_msg', timestamp: '2026-12-16T15:05:00Z', payload: { type: 'item_completed', item: { type: 'CommandExecution', command: ['/bin/zsh', '-lc', 'ssh lyra squeue'], duration: { secs: 30, nanos: 0 }, exit_code: 0, aggregated_output: '' } } },
+  ];
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cmuxj-')), 't.jsonl');
+  fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const st = scanTranscript(file, undefined);
+  const t = (s: string) => Date.parse(s) / 1000;
+  assert.deepEqual(st.cmds!.map((c) => [c.start, c.end, c.text, c.description]), [
+    [t('2026-12-16T15:00:00Z'), t('2026-12-16T15:00:20Z'), 'cscs.sh "squeue"', 'Check the queue'],
+    [t('2026-12-16T15:04:30Z'), t('2026-12-16T15:05:00Z'), 'ssh lyra squeue', undefined],
+  ]);
+  assert.deepEqual(Object.keys(st.running ?? {}), []);
 });

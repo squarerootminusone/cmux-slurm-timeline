@@ -23,6 +23,10 @@ export interface Submission {
   via?: string | null;
   /** The words of the command that ran sbatch (`ssh … host`, a wrapper path), for cluster matching. */
   target: string;
+  /** Found in a cluster's own list of your jobs, not printed in the transcript (src/roster.ts):
+      its cluster, and what tied it to the thread. */
+  cluster?: string;
+  how?: 'time' | 'dependency' | 'script' | 'none';
 }
 
 export interface CockpitRef {
@@ -57,6 +61,19 @@ export interface TranscriptState {
   background: Background[];
   /** The latest ETA the agent gave each job, by job id (src/eta.ts). */
   etas?: Record<string, SaidEta>;
+  /** Foreground commands that could reach a cluster, with when they ran: a job submitted while
+      one ran is likely its thread's (src/attribute.ts). */
+  cmds?: Cmd[];
+  /** Such commands started and not yet answered, by tool call id. */
+  running?: Record<string, Cmd>;
+}
+
+export interface Cmd {
+  /** Epoch seconds: the call, and its answer. */
+  start: number;
+  end: number;
+  text: string;
+  description?: string;
 }
 
 interface Background {
@@ -75,6 +92,12 @@ const MAX_REFS = 400;
 const MAX_ETAS = 400;
 const MAX_SUBS = 400;
 const MAX_BACKGROUND = 50;
+const MAX_CMDS = 1500;
+/** Commands are kept this long after they ended: a job is tied to one within minutes (the tie is kept). */
+export const CMD_SECONDS = 86400;
+const CMD_TEXT = 1000;
+// A command that might submit to a cluster: over ssh, through a script, or sbatch itself.
+const REACHES = /\bssh\b|\.sh\b|\bsbatch\b/;
 const MAX_BACKGROUND_BYTES = 4 << 20;
 
 type Block = {
@@ -92,6 +115,7 @@ type CodexItem = {
   command?: string[];
   aggregated_output?: string;
   exit_code?: number;
+  duration?: { secs?: number; nanos?: number };
   server?: string;
   tool?: string;
   arguments?: Record<string, unknown>;
@@ -457,6 +481,16 @@ function handleCodex(item: CodexItem, at: number, st: TranscriptState): void {
   const c = item.command;
   const command = /^-l?c$/.test(c.at(-2) ?? '') ? c.at(-1)! : c.join(' ');
   if (runsSbatch(command)) noteSubmission(command, item.aggregated_output ?? '', at, st, item.exit_code !== 0);
+  if (REACHES.test(command)) noteCmd(st, { start: at - Math.ceil((item.duration?.secs ?? 0) + (item.duration?.nanos ?? 0) / 1e9), end: at, text: stripHeredocs(command).slice(0, CMD_TEXT) });
+}
+
+function noteCmd(st: TranscriptState, c: Cmd): void {
+  const cmds = (st.cmds ??= []);
+  cmds.push(c);
+  const old = c.end - CMD_SECONDS;
+  let drop = 0;
+  while (drop < cmds.length && cmds[drop]!.end < old) drop++;
+  cmds.splice(0, Math.max(drop, cmds.length - MAX_CMDS));
 }
 
 function handle(line: string, st: TranscriptState): void {
@@ -481,6 +515,8 @@ function handle(line: string, st: TranscriptState): void {
     if (b.type === 'tool_use' && b.id && b.name) {
       const input = b.input ?? {};
       const description = typeof input.description === 'string' ? input.description.slice(0, 300) : undefined;
+      if (b.name === 'Bash' && typeof input.command === 'string' && !input.run_in_background && REACHES.test(input.command))
+        (st.running ??= {})[b.id] = { start: at, end: at, text: stripHeredocs(input.command).slice(0, CMD_TEXT), description };
       if (b.name === 'Bash' && typeof input.command === 'string' && /\bsbatch\b/.test(input.command) && runsSbatch(input.command))
         st.pending[b.id] = { kind: 'sbatch', cmd: input.command.slice(0, 50_000), description };
       else if (b.name === 'Bash' && typeof input.command === 'string' && input.command.includes('.sh')) {
@@ -488,7 +524,13 @@ function handle(line: string, st: TranscriptState): void {
         if (via) st.pending[b.id] = { kind: 'sbatch', cmd: input.command.slice(0, 50_000), description, via };
       }
       else if (b.name.startsWith('mcp__cockpit__')) noteCockpit(b.name, input, at, st);
-    } else if (b.type === 'tool_result' && b.tool_use_id && st.pending[b.tool_use_id]) {
+    } else if (b.type === 'tool_result' && b.tool_use_id && st.running?.[b.tool_use_id]) {
+      const c = st.running[b.tool_use_id]!;
+      delete st.running[b.tool_use_id];
+      // Moved to the background: it ran on, nobody knows how long, so it is no evidence.
+      if (!/^Command (?:running in|was moved to the) background\b/.test(textOf(b.content))) noteCmd(st, { ...c, end: at });
+    }
+    if (b.type === 'tool_result' && b.tool_use_id && st.pending[b.tool_use_id]) {
       const p = st.pending[b.tool_use_id]!;
       delete st.pending[b.tool_use_id];
       const text = fullOutput(textOf(b.content));
@@ -527,9 +569,10 @@ const ETA_LINE = /ETA\W[^\n]{0,20}\d{3}/;
 
 function relevant(line: string, st: TranscriptState): boolean {
   if (line.includes('sbatch') || line.includes('mcp__cockpit__') || line.includes(CODEX_COCKPIT) || ETA_LINE.test(line)) return true;
-  if (line.includes('.sh') && line.includes('"tool_use"')) return true;
+  if ((line.includes('.sh') || line.includes('ssh')) && (line.includes('"tool_use"') || line.includes('CommandExecution'))) return true;
   if (!line.includes('tool_result')) return false;
   for (const id of Object.keys(st.pending)) if (line.includes(id)) return true;
+  for (const id of Object.keys(st.running ?? {})) if (line.includes(id)) return true;
   return false;
 }
 
@@ -558,7 +601,7 @@ export function scanTranscript(file: string, prev: TranscriptState | undefined):
       for (let nl = buf.indexOf(10, start); nl >= 0; nl = buf.indexOf(10, start)) {
         // Cheap byte-level prefilter before decoding: most lines are irrelevant.
         const slice = buf.subarray(start, nl);
-        if (slice.includes('sbatch') || slice.includes('mcp__cockpit__') || slice.includes(CODEX_COCKPIT) || slice.includes('ETA') || (slice.includes('.sh') && slice.includes('"tool_use"')) || (Object.keys(st.pending).length && slice.includes('tool_result'))) {
+        if (slice.includes('sbatch') || slice.includes('mcp__cockpit__') || slice.includes(CODEX_COCKPIT) || slice.includes('ETA') || ((slice.includes('.sh') || slice.includes('ssh')) && (slice.includes('"tool_use"') || slice.includes('CommandExecution'))) || ((Object.keys(st.pending).length || Object.keys(st.running ?? {}).length) && slice.includes('tool_result'))) {
           const line = slice.toString('utf8');
           if (relevant(line, st)) handle(line, st);
         }
@@ -572,6 +615,9 @@ export function scanTranscript(file: string, prev: TranscriptState | undefined):
     fs.closeSync(fd);
   }
   readBackground(st);
+  // A call that never got its answer (interrupted, the session ended) stops counting after a day.
+  const stale = Date.now() / 1000 - 86400;
+  for (const [id, c] of Object.entries(st.running ?? {})) if (c.start < stale) delete st.running![id];
   return st;
 }
 
