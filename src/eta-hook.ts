@@ -22,7 +22,7 @@ if (ids.length) {
       hookEventName: 'PostToolUse',
       additionalContext:
         `Submitted Slurm job${many ? 's' : ''} ${ids.slice(0, 12).join(', ')}${ids.length > 12 ? ', …' : ''}. It is ${clock} now. ` +
-        `In your next message to the user give ${many ? 'each job' : 'it'} an ETA on a line of its own, exactly in this form (the jobs sidebar reads it): ` +
+        `In the reply that ends this turn (not in a note between tool calls, which is not kept word for word) give ${many ? 'each job' : 'it'} an ETA on a line of its own, exactly in this form (the jobs sidebar reads it): ` +
         `\`ETA ${ids[0]}: ~25 min run, done ~16:40 (basis)\`. ${many ? 'Jobs with the same ETA can share a line (`ETA 123, 124: …`). ' : ''}` +
         'Estimate from the closest finished run, not the time limit; say "provisional" in the basis if it is a guess. Give the line again, updated, whenever you check on the job.',
     },
