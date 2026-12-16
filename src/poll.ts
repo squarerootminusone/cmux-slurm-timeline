@@ -6,6 +6,7 @@ import { assemble, clusterOfRun, clusterOfSub, type ClusterPoll, type ThreadInpu
 import { openThreads } from './cmux.ts';
 import { fetchBoard, resolveRef, type Board } from './cockpit.ts';
 import { CONFIG_DIR, STATE_FILE, expandHome, loadConfig, type Config } from './config.ts';
+import type { SaidEta } from './eta.ts';
 import { appendHistory } from './history.ts';
 import { pollQueues, type ClusterQueues } from './queues.ts';
 import { pollSlurm, run } from './slurm.ts';
@@ -30,6 +31,7 @@ interface State {
   writtenView: string;
   writtenJobs: Record<string, string>;
   writtenNotices: string;
+  writtenEnds: Record<string, number>;
   /** Per cluster: queue lanes (wait estimate, running vs cap). */
   queues: Record<string, ClusterQueues>;
   /** After a re-read (STATE_VERSION bump): per transcript, the submissions no cluster had rejected
@@ -48,7 +50,7 @@ const STATE_VERSION = 15;
 function loadState(): State {
   const fresh: State = {
     version: STATE_VERSION, transcripts: {}, polls: {}, adopted: {}, colors: {}, queues: {},
-    written: '', writtenAt: 0, writtenView: '', writtenJobs: {}, writtenNotices: '', dueSince: null,
+    written: '', writtenAt: 0, writtenView: '', writtenJobs: {}, writtenNotices: '', writtenEnds: {}, dueSince: null,
   };
   try {
     const s = { ...fresh, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) } as State;
@@ -102,6 +104,12 @@ export function withFollowers(subs: Submission[], adopted: Record<string, Record
   return out;
 }
 
+function latestEtas(all: Record<string, SaidEta>[]): Record<string, SaidEta> {
+  const out: Record<string, SaidEta> = {};
+  for (const etas of all) for (const [id, e] of Object.entries(etas)) if (e.at > (out[id]?.at ?? -1)) out[id] = e;
+  return out;
+}
+
 const CERT_TEXT = 'ssh certificate expires';
 
 /** When a certificate file last changed (epoch seconds), 0 if it is not there. */
@@ -150,6 +158,7 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
     surfaceId: t.surfaceId,
     subs: withFollowers(t.transcripts.flatMap((f) => (state.transcripts[f]?.subs ?? []).map((s) => ({ ...s, surfaceId: t.surfaces[f] }))).filter((s) => s.at >= lookback), state.adopted, cfg),
     refs: t.transcripts.flatMap((f) => (state.transcripts[f]?.refs ?? []).map((r) => ({ ...r, surfaceId: t.surfaces[f] }))),
+    etas: latestEtas(t.transcripts.map((f) => state.transcripts[f]?.etas ?? {})),
   }));
 
   let board: Board | null = null;
@@ -299,7 +308,7 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
 
 /* Every write reloads the panel: cmux freezes for a moment and the zoom resets. So a write goes
    out at once only for what you would want to see now: a job that is new or changed state, a
-   live job gone, a cluster going dark or coming back, a new view. Everything else (node-hours,
+   live job gone, an ETA its thread moved, a cluster going dark or coming back, a new view. Everything else (node-hours,
    ended jobs ageing out, progress beats, lanes reshuffled as time passes) waits for the next
    such write, or half an hour. */
 const FLUSH_SECONDS = 1800;
@@ -316,12 +325,22 @@ export function jobStates(data: PanelData): Record<string, string> {
   return out;
 }
 
+/** Where the ETAs threads gave put each live job: its end, or while queued its run time. */
+export function saidEnds(data: PanelData): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const t of data.threads) for (const j of t.jobs) if (j.saidAt !== null) out[j.key] = j.state === 'queued' ? j.duration : j.end;
+  return out;
+}
+
+const ETA_MOVED_SECONDS = 300;
+
 export function shouldWrite(
-  prev: Pick<State, 'writtenAt' | 'writtenView' | 'writtenJobs' | 'writtenNotices'>,
+  prev: Pick<State, 'writtenAt' | 'writtenView' | 'writtenJobs' | 'writtenNotices'> & { writtenEnds?: Record<string, number> },
   jobs: Record<string, string>,
   notices: string,
   viewHash: string,
-  now: number
+  now: number,
+  ends: Record<string, number> = {}
 ): boolean {
   if (viewHash !== prev.writtenView) return true;
   // An array finishing task by task must not stall cmux every 30 s.
@@ -330,6 +349,8 @@ export function shouldWrite(
   for (const [key, st] of Object.entries(jobs)) if (prev.writtenJobs[key] !== st) return true;
   for (const [key, st] of Object.entries(prev.writtenJobs))
     if (!(key in jobs) && (st === 'running' || st === 'queued')) return true;
+  for (const [key, end] of Object.entries(ends))
+    if (Math.abs(end - (prev.writtenEnds?.[key] ?? -Infinity)) >= ETA_MOVED_SECONDS) return true;
   return now - prev.writtenAt >= FLUSH_SECONDS;
 }
 
@@ -426,6 +447,7 @@ async function main(): Promise<void> {
     const hash = String(text.length) + ':' + simpleHash(text);
     const now = Math.floor(Date.now() / 1000);
     const jobs = jobStates(data);
+    const ends = saidEnds(data);
     const notices = JSON.stringify([
       data.notices.map((n) => [n.cluster, n.text, n.level]),
       Object.entries(data.queues).map(([c, q]) => [c, !!q.error, q.lanes.map((l) => [l.label, l.held, l.cap])]),
@@ -435,13 +457,13 @@ async function main(): Promise<void> {
     const force = process.argv.includes('--now');
     const missing = !fs.existsSync(cfg.sidebarFile);
     const cleared = certCleared(state.writtenNotices, notices);
-    const due = missing || force || cleared || (hash !== state.written && shouldWrite(state, jobs, notices, viewHash, now));
+    const due = missing || force || cleared || (hash !== state.written && shouldWrite(state, jobs, notices, viewHash, now, ends));
     state.dueSince = due ? state.dueSince ?? now : null;
     if (due && (missing || force || cleared || now - state.dueSince! >= MAX_DEFER_SECONDS || await inputPaused(IDLE_WAIT_MS, renewed))) {
       fs.mkdirSync(path.dirname(cfg.sidebarFile), { recursive: true });
       // In place, not write-and-rename: cmux's hot reload watches the file itself.
       fs.writeFileSync(cfg.sidebarFile, text);
-      Object.assign(state, { written: hash, writtenAt: now, writtenView: viewHash, writtenJobs: jobs, writtenNotices: notices, dueSince: null });
+      Object.assign(state, { written: hash, writtenAt: now, writtenView: viewHash, writtenJobs: jobs, writtenNotices: notices, writtenEnds: ends, dueSince: null });
     }
     saveState(state);
     if (process.argv.includes('--print')) console.log(JSON.stringify(data, null, 1));

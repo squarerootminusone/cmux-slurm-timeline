@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { etasIn, type SaidEta } from './eta.ts';
 
 /* Incremental reader for Claude Code and Codex transcripts (JSONL). It keeps a byte offset per file
    and only parses lines that can matter, because a long thread's transcript runs to hundreds of MB. */
@@ -42,6 +43,8 @@ export interface TranscriptState {
   refs: CockpitRef[];
   /** sbatch commands run in the background: their ids land in an output file, not the transcript. */
   background: Background[];
+  /** The latest ETA the agent gave each job, by job id (src/eta.ts). */
+  etas?: Record<string, SaidEta>;
 }
 
 interface Background {
@@ -56,6 +59,7 @@ interface Background {
 export const emptyTranscript = (): TranscriptState => ({ offset: 0, size: 0, pending: {}, subs: [], refs: [], background: [] });
 
 const MAX_REFS = 400;
+const MAX_ETAS = 400;
 const MAX_SUBS = 400;
 const MAX_BACKGROUND = 50;
 const MAX_BACKGROUND_BYTES = 4 << 20;
@@ -323,6 +327,14 @@ function noteCockpit(tool: string, input: Record<string, unknown>, at: number, s
   if (st.refs.length > MAX_REFS) st.refs.splice(0, st.refs.length - MAX_REFS);
 }
 
+function noteEtas(text: string, at: number, st: TranscriptState): void {
+  const said = etasIn(text, at);
+  if (!Object.keys(said).length) return;
+  const all = Object.entries({ ...st.etas, ...said });
+  if (all.length > MAX_ETAS) all.sort((a, b) => a[1].at - b[1].at).splice(0, all.length - MAX_ETAS);
+  st.etas = Object.fromEntries(all);
+}
+
 /* A Codex row. Tool calls there are JavaScript, and a slow command's output arrives in a later
    call, so read the event Codex logs when a command or MCP call has finished. */
 function handleCodex(item: CodexItem, at: number, st: TranscriptState): void {
@@ -338,7 +350,7 @@ function handleCodex(item: CodexItem, at: number, st: TranscriptState): void {
 }
 
 function handle(line: string, st: TranscriptState): void {
-  let row: { type?: string; timestamp?: string; message?: { content?: unknown }; payload?: { type?: string; item?: CodexItem } };
+  let row: { type?: string; timestamp?: string; message?: { content?: unknown }; payload?: { type?: string; item?: CodexItem; role?: string; content?: unknown } };
   try {
     row = JSON.parse(line);
   } catch {
@@ -347,11 +359,14 @@ function handle(line: string, st: TranscriptState): void {
   const at = Math.floor(Date.parse(row.timestamp ?? '') / 1000);
   if (row.type === 'event_msg' && row.payload?.type === 'item_completed' && row.payload.item && Number.isFinite(at))
     return handleCodex(row.payload.item, at, st);
+  if (row.type === 'response_item' && row.payload?.type === 'message' && row.payload.role === 'assistant' && Number.isFinite(at))
+    return noteEtas(textOf(row.payload.content), at, st);
   // Only the conversation itself: other rows (api-request-blob) replay old tool calls and
   // results with no time of their own, and would date an old submission now.
   if (row.type !== 'user' && row.type !== 'assistant') return;
   const content = row.message?.content;
   if (!Array.isArray(content) || !Number.isFinite(at)) return;
+  if (row.type === 'assistant') noteEtas(textOf(content), at, st);
   for (const b of content as Block[]) {
     if (b.type === 'tool_use' && b.id && b.name) {
       const input = b.input ?? {};
@@ -380,9 +395,11 @@ function handle(line: string, st: TranscriptState): void {
 }
 
 const CODEX_COCKPIT = '"server":"cockpit"';
+// On the raw JSON line, where a newline before ETA reads `\nETA`.
+const ETA_LINE = /ETA\W[^\n]{0,20}\d{3}/;
 
 function relevant(line: string, st: TranscriptState): boolean {
-  if (line.includes('sbatch') || line.includes('mcp__cockpit__') || line.includes(CODEX_COCKPIT)) return true;
+  if (line.includes('sbatch') || line.includes('mcp__cockpit__') || line.includes(CODEX_COCKPIT) || ETA_LINE.test(line)) return true;
   if (!line.includes('tool_result')) return false;
   for (const id of Object.keys(st.pending)) if (line.includes(id)) return true;
   return false;
@@ -413,7 +430,7 @@ export function scanTranscript(file: string, prev: TranscriptState | undefined):
       for (let nl = buf.indexOf(10, start); nl >= 0; nl = buf.indexOf(10, start)) {
         // Cheap byte-level prefilter before decoding: most lines are irrelevant.
         const slice = buf.subarray(start, nl);
-        if (slice.includes('sbatch') || slice.includes('mcp__cockpit__') || slice.includes(CODEX_COCKPIT) || (Object.keys(st.pending).length && slice.includes('tool_result'))) {
+        if (slice.includes('sbatch') || slice.includes('mcp__cockpit__') || slice.includes(CODEX_COCKPIT) || slice.includes('ETA') || (Object.keys(st.pending).length && slice.includes('tool_result'))) {
           const line = slice.toString('utf8');
           if (relevant(line, st)) handle(line, st);
         }

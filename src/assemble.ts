@@ -1,6 +1,7 @@
 import { classify, type ClusterRule } from './config.ts';
 import type { Board, CockpitRun } from './cockpit.ts';
 import { resolveRef } from './cockpit.ts';
+import { pastRun, saidEnd, type SaidEta } from './eta.ts';
 import type { SlurmJob } from './slurm.ts';
 import type { CockpitRef, Submission } from './transcripts.ts';
 import type { ClusterQueues } from './queues.ts';
@@ -30,6 +31,8 @@ export interface ThreadInput {
   /** Each with the terminal of the agent it came from, when known. */
   subs: (Submission & { surfaceId?: string | null })[];
   refs: (CockpitRef & { surfaceId?: string | null })[];
+  /** Job id → the ETA this thread last gave it. */
+  etas?: Record<string, SaidEta>;
 }
 
 export interface AssembleInput {
@@ -119,6 +122,13 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
   for (const r of inp.board?.all ?? [])
     if (r.jobId && (runByJob.get(r.jobId)?.runningSince ?? -1) < (r.runningSince ?? 0)) runByJob.set(r.jobId, r);
 
+  // A job may be checked on, and given a new ETA, from another thread than its own.
+  const etas = new Map<string, SaidEta>();
+  for (const t of inp.threads)
+    for (const [id, e] of Object.entries(t.etas ?? {})) if (e.at > (etas.get(id)?.at ?? -1)) etas.set(id, e);
+  const runsIn = new Map<string, number>();
+  for (const r of runs.values()) if (r.jobId) runsIn.set(r.jobId, (runsIn.get(r.jobId) ?? 0) + 1);
+
   const threads: PanelThread[] = [];
   for (const t of inp.threads) {
     // A job with no run of its own links to the idea this thread touched last.
@@ -149,11 +159,14 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
         surfaceId: sub?.surfaceId ?? null,
         url: run?.url ?? ideaUrl,
       });
-      if (job) allocs.set(key, { job, gpus: j?.gpus ?? 0 });
+      if (!job) return;
+      const said = etas.get(jobId);
+      if (said) applySaid(job, said, j?.limit ?? null);
+      allocs.set(key, { job, gpus: j?.gpus ?? 0 });
     };
     for (const [jobId, { sub, cluster }] of subByJob) allocBar(cluster, jobId, sub);
 
-    const runJobs: { job: PanelJob; lane: number | null }[] = [];
+    const runJobs: { job: PanelJob; lane: number | null; measured: number }[] = [];
     for (const r of runs.values()) {
       if (owner.get(r.id)?.thread !== t.workspaceId) continue;
       const viaSub = r.jobId ? subByJob.get(r.jobId) : undefined;
@@ -173,7 +186,8 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
       const poll = inp.polls[cluster];
       const last = alloc?.state === 'running' ? (poll && !poll.error ? null : Math.max(beat, poll?.okAt ?? 0)) : beat;
       let end: number;
-      if (state === 'running' && r.pct && r.pct > 0.01 && beat > from) end = from + (beat - from) / r.pct;
+      const measured = state === 'running' && !!r.pct && r.pct > 0.01 && beat > from;
+      if (measured) end = from + (beat - from) / r.pct!;
       else end = from + duration;
       let note = '';
       // The scheduler outranks the board: an allocation that ended took its runs with it.
@@ -182,16 +196,18 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
         end = alloc.end ?? end;
         note = `allocation ${alloc.raw.toLowerCase()}`;
       }
-      runJobs.push({
-        lane: r.lane,
-        job: {
-          key: `cockpit:${r.id}`, name: r.title, cluster, group: groupKey(cluster, r.jobId, r.podName),
-          state, start, last, end: start === null ? 0 : end, duration, jobId: r.jobId, note,
-          basis: r.estimateMin || (state === 'running' && r.pct && r.pct > 0.01 && beat > from) ? 'estimate' : null,
-          description: r.description || viaSub?.sub.description || '',
-          surfaceId: owner.get(r.id)!.surfaceId, url: r.url,
-        },
-      });
+      const job: PanelJob = {
+        key: `cockpit:${r.id}`, name: r.title, cluster, group: groupKey(cluster, r.jobId, r.podName),
+        state, start, last, end: start === null ? 0 : end, duration, jobId: r.jobId, note,
+        basis: r.estimateMin || measured ? 'estimate' : null, saidAt: null,
+        description: r.description || viaSub?.sub.description || '',
+        surfaceId: owner.get(r.id)!.surfaceId, url: r.url,
+      };
+      // The job's ETA is its run's too when it holds just this one; progress measured since outranks it.
+      const measuredAt = measured ? (r.updatedAt ?? 0) / 1000 : 0;
+      const said = r.jobId && runsIn.get(r.jobId) === 1 ? etas.get(r.jobId) : undefined;
+      if (said && said.at >= measuredAt) applySaid(job, said, alloc?.limit ?? null);
+      runJobs.push({ lane: r.lane, job, measured: measuredAt });
     }
 
     // Units: an allocation with the runs inside it, or a run with no allocation of its own.
@@ -207,10 +223,17 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
       if (u) u.runs.push(rj);
       else units.push({ cluster: rj.job.cluster, alloc: null, gpus: 0, runs: [rj] });
     }
-    // A running allocation is expected to end with its runs, not at its time limit.
+    // A running allocation is expected to end with its runs, not at its time limit, unless the
+    // thread has said since when it ends.
     for (const u of units) {
-      const last = u.runs.filter((r) => r.job.start !== null).map((r) => r.job).sort((a, b) => b.end - a.end)[0];
-      if (u.alloc?.state === 'running' && last && last.end < u.alloc.end) Object.assign(u.alloc, { end: last.end, basis: last.basis });
+      const last = u.runs.filter((r) => r.job.start !== null).sort((a, b) => b.job.end - a.job.end)[0];
+      const said = u.alloc?.saidAt ?? null;
+      if (u.alloc?.state !== 'running' || !last) continue;
+      const limit = jobOf(u.cluster, u.alloc.jobId!)?.limit ?? null;
+      const kill = limit === null ? Infinity : u.alloc.start! + limit;
+      const better = said !== null ? (last.measured ?? 0) > said : u.alloc.basis === 'past' ? last.job.basis !== null : last.job.end < u.alloc.end;
+      if (!better) continue;
+      Object.assign(u.alloc, last.job.end < kill ? { end: last.job.end, basis: last.job.basis, saidAt: last.job.saidAt } : { end: kill, basis: 'limit', saidAt: null });
     }
     // Ended jobs stay as far back as the widest zoom shows; the panel draws those in its range.
     const live = (j: PanelJob) => j.state === 'running' || j.state === 'queued' || j.end >= now - HISTORY_HOURS * 3600;
@@ -317,7 +340,8 @@ interface Unit {
   cluster: string;
   alloc: PanelJob | null;
   gpus: number;
-  runs: { job: PanelJob; lane: number | null }[];
+  /** `measured`: when the progress behind a run's end was reported, 0 if none was. */
+  runs: { job: PanelJob; lane: number | null; measured?: number }[];
 }
 
 const MAX_LANES_PER_JOB = 8;
@@ -401,6 +425,19 @@ export function pack(units: Unit[], now: number, prefix: string): { lanes: numbe
   return { lanes: freeAt.length, bars: out };
 }
 
+/* Put the end its thread gave on a live job, never past the time limit that would kill it. */
+function applySaid(job: PanelJob, said: SaidEta, limit: number | null): void {
+  if (job.state === 'queued' && said.run !== undefined) {
+    const duration = limit === null ? said.run : Math.min(said.run, limit);
+    Object.assign(job, { duration, end: job.start === null ? 0 : job.start + duration, basis: 'estimate', saidAt: said.at });
+  } else if (job.state === 'running' && job.start !== null) {
+    const end = saidEnd(said, job.start);
+    if (end === null) return;
+    const kill = limit === null ? Infinity : job.start + limit;
+    Object.assign(job, end < kill ? { end, basis: 'estimate', saidAt: said.at } : { end: kill, basis: 'limit', saidAt: null });
+  }
+}
+
 /* One Slurm job as the panel draws it, from the last poll (or, never answered, from the
    submission alone). */
 function slurmJob(cluster: string, jobId: string, j: SlurmJob | null, sub: Submission | null, poll: ClusterPoll | undefined, now: number, about: Pick<PanelJob, 'description' | 'surfaceId' | 'url'>): PanelJob | null {
@@ -408,9 +445,14 @@ function slurmJob(cluster: string, jobId: string, j: SlurmJob | null, sub: Submi
   let start: number | null, last: number | null, end: number;
   let duration = 3600;
   let note = '';
+  let basis: PanelJob['basis'] = j?.limit ? 'limit' : null;
   if (j) {
     state = j.state;
     duration = j.limit ?? 3600;
+    // Most jobs end long before their limit: how long ones like it ran is the better guess, until
+    // this one has outlasted them.
+    const past = state === 'queued' || state === 'running' ? pastRun(j, Object.values(poll?.jobs ?? {})) : null;
+    if (past !== null && (state === 'queued' || (j.start !== null && j.start + past > now))) [duration, basis] = [past, 'past'];
     start = j.start ?? (state === 'queued' ? null : sub?.at ?? j.submit ?? now);
     if (state === 'done' || state === 'failed') {
       end = j.end ?? start ?? now;
@@ -435,7 +477,7 @@ function slurmJob(cluster: string, jobId: string, j: SlurmJob | null, sub: Submi
     note = poll?.error ? 'not polled: cluster unreachable' : 'not polled yet';
   }
   const name = (j?.name && j.name !== 'batch' ? j.name : sub?.name ?? `job ${jobId}`) + (j && j.tasks > 1 ? ` ×${j.tasks}` : '');
-  return { key: `slurm:${cluster}:${jobId}`, name, cluster, group: groupKey(cluster, jobId, null), state, start, last, end, duration, basis: j?.limit ? 'limit' : null, jobId, note, ...about };
+  return { key: `slurm:${cluster}:${jobId}`, name, cluster, group: groupKey(cluster, jobId, null), state, start, last, end, duration, basis, saidAt: null, jobId, note, ...about };
 }
 
 export function groupKey(cluster: string, jobId: string | null, pod: string | null): string {

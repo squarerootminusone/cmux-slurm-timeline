@@ -235,7 +235,8 @@ function grid(height: number): View[] {
       .marginLeading(() => (i < ticks().length ? tickX(ticks()[i]!) : 0)));
 }
 
-/* When a live job ends, as well as we know: "by" its time limit, or "ETA" from an estimate. */
+/* When a live job ends, as well as we know: "by" its time limit, or "ETA" from an estimate: the
+   thread's (and when it gave it), cockpit's, or how long jobs like it ran. */
 function clockAt(t: number): string {
   const d = new Date(t * 1000);
   const time = `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -247,12 +248,13 @@ function clockAt(t: number): string {
 function etaText(j: PanelBar): string {
   const t = minute();
   const limit = j.basis === 'limit';
-  const ends = (end: number) => `${limit ? 'ends by' : 'ETA'} ${clockAt(end)} (in ${ago(end - t)}${limit ? ', time limit' : ''})`;
+  const from = limit ? ', time limit' : j.basis === 'past' ? ', from past runs' : j.saidAt !== null ? `, as of ${clockAt(j.saidAt)}` : '';
+  const ends = (end: number) => `${limit ? 'ends by' : 'ETA'} ${clockAt(end)} (in ${ago(end - t)}${from})`;
   if (j.state === 'running') {
     if (!j.basis) return 'ETA unknown';
     return j.end > t ? ends(j.end) : limit ? 'ETA: at its time limit' : `ETA was ${clockAt(j.end)}, running over`;
   }
-  const runs = j.basis ? `, then ${limit ? 'up to' : 'about'} ${ago(j.duration)}` : '';
+  const runs = j.basis ? `, then ${limit ? 'up to' : 'about'} ${ago(j.duration)}${j.basis === 'past' ? ' (from past runs)' : ''}` : '';
   if (j.start === null) return `start not known yet${runs}`;
   return (j.start > t ? `starts about ${clockAt(j.start)} (in ${ago(j.start - t)})` : 'due to start') + runs;
 }

@@ -19,6 +19,10 @@ Hover a job to see what it is for; click it to go to the Claude thread that subm
   `~/.config/cmux-jobs/config.json`. Wrapper scripts are not run to poll unless `"trustWrappers": true`.
 - It asks each cluster about those ids over ssh with `sacct` and `squeue` (read-only). Jobs that
   wait on one of yours (`afterok:N`) join the same thread.
+- A job's ETA is what its thread last said on a line of its own (`ETA 4208449: ~25 min run, done ~16:40`),
+  else its cockpit run's, else how long earlier jobs with the same name (numbers aside) and limit ran, else its time
+  limit. Ask for that line in your `CLAUDE.md` / `AGENTS.md`; `scripts/eta-hook.sh`, set as a Claude Code
+  `PostToolUse` hook on `Bash`, reminds the thread after each submission.
 - Node-hours come from all your jobs on the cluster (`sacct -u $USER`), not only the ones it found.
 - Queues: `sbatch --test-only` (submits nothing) gives the wait for debug and normal, and your QOS
   caps (`sacctmgr`) give the `X/Y`.

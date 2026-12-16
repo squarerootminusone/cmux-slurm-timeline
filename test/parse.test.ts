@@ -3,6 +3,7 @@ import test from 'node:test';
 import { assemble, FAMILIES, pack } from '../src/assemble.ts';
 import type { PanelJob, PanelSection } from '../src/types.ts';
 import { certCleared, idleFromIoreg, shouldWrite } from '../src/poll.ts';
+import { etasIn, pastRun, saidEnd } from '../src/eta.ts';
 import { fetchBoard, parseBoard, resolveRef } from '../src/cockpit.ts';
 import { classify, DEFAULT_CLUSTERS, loadConfig, type ClusterRule } from '../src/config.ts';
 import { threadsFromSessions } from '../src/cmux.ts';
@@ -12,6 +13,7 @@ import { appendHistory, readHistory, toCsv } from '../src/history.ts';
 import { lanesFor, laneUse, optionOf, parseInfo, parseTest, testQuery } from '../src/queues.ts';
 import { followersIn, gpusIn, limitSeconds, liveness, parseQuery, QUERY_SPLIT, stateOf } from '../src/slurm.ts';
 import { jobIdsIn, jobNameOf, runsSbatch, sbatchTarget, scanTranscript, shellWords, sshPrefix, stripHeredocs, wrapperOf } from '../src/transcripts.ts';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -434,6 +436,108 @@ test('the panel is rewritten at once only for what you want to see now', () => {
   const just = { ...prev, writtenAt: NOW - 30 };
   assert.equal(shouldWrite(just, { a: 'done', b: 'done' }, '[]', 'v', NOW), false, 'not again right after a write');
   assert.equal(shouldWrite(just, same, '[]', 'v2', NOW), true, 'unless the view changed');
+  const said = { ...prev, writtenEnds: { a: 5000 } };
+  assert.equal(shouldWrite(said, same, '[]', 'v', NOW, { a: 5100 }), false, 'an ETA that barely moved');
+  assert.equal(shouldWrite(said, same, '[]', 'v', NOW, { a: 5600 }), true, 'an ETA that moved');
+  assert.equal(shouldWrite(prev, same, '[]', 'v', NOW, { a: 5000 }), true, 'a first ETA');
+});
+
+test('ETA lines: what an agent may write, and what is not one', () => {
+  const at = new Date(2026, 11, 16, 15, 0).getTime() / 1000; // a Wednesday
+  const on = (d: number, h: number, m: number) => new Date(2026, 11, d, h, m).getTime() / 1000;
+  const one = (line: string) => etasIn(line, at)['4208449'];
+  assert.deepEqual(one('ETA 4208449: ~25 min run, done ~16:40 (last run)'), { at, run: 1500, done: on(16, 16, 40) });
+  assert.deepEqual(one('Submitted.\n\n- `ETA 4208449: ~1 h 20 min run, done ~16:40 (provisional)`\nMore.'), { at, run: 4800, done: on(16, 16, 40) });
+  assert.deepEqual(one('**ETA 4208449:** 20–30 min run'), { at, run: 1800 }, 'of a range, the later end');
+  assert.deepEqual(one('ETA job 4208449: 1.5h run'), { at, run: 5400 });
+  assert.deepEqual(one('ETA 4208449: done ~02:10'), { at, done: on(17, 2, 10) }, 'past midnight');
+  assert.deepEqual(one('ETA 4208449: done 14:55'), { at, done: on(16, 14, 55) }, 'just before it was said');
+  assert.deepEqual(one('ETA 4208449: ~2 days run, done ~Fri 15:00'), { at, run: 172800, done: on(18, 15, 0) });
+  assert.deepEqual(one('ETA 4208449: done ~24 Dec 09:00'), { at, done: on(24, 9, 0) });
+  assert.deepEqual(one('ETA 4208449: done ~2 Jan 09:00')!.done, new Date(2027, 0, 2, 9, 0).getTime() / 1000);
+  assert.deepEqual(Object.keys(etasIn('ETA 4208449, 4208450 and 4208451: 10 min run', at)), ['4208449', '4208450', '4208451']);
+  for (const no of ['ETA <job id>: ~25 min run', 'ETA 4208449: unknown', 'The ETA 4208449: 5 min run', 'ETA is 25 min for 4208449', 'ETA 4208449: waits on a 12:00 slot'])
+    assert.equal(one(no), undefined, no);
+  assert.equal(saidEnd({ at: 100, run: 600, done: 900 }, 200), 800, 'said before it started: only the run time holds');
+  assert.equal(saidEnd({ at: 300, run: 600, done: 900 }, 200), 900);
+});
+
+test('ETAs are read from what the agent wrote, in Claude and Codex transcripts', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cmuxj-')), 't.jsonl');
+  const text = (t: string) => [{ type: 'text', text: t }];
+  const rows = [
+    { type: 'assistant', timestamp: '2026-12-16T12:00:00Z', message: { content: text('ETA 1111: 10 min run') } },
+    { type: 'assistant', timestamp: '2026-12-16T12:05:00Z', message: { content: text('Slower.\nETA 1111: 20 min run') } },
+    { type: 'user', timestamp: '2026-12-16T12:06:00Z', message: { content: text('ETA 2222: 10 min run') } },
+    { type: 'response_item', timestamp: '2026-12-16T12:07:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ETA 3333: 30 min run' }] } },
+    { type: 'response_item', timestamp: '2026-12-16T12:08:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'ETA 4444: 30 min run' }] } },
+  ];
+  fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const { etas } = scanTranscript(file, undefined);
+  assert.deepEqual(Object.entries(etas!).map(([id, e]) => [id, e.run]), [['1111', 1200], ['3333', 1800]]);
+});
+
+test('a live job ends by its thread, else by past runs, else at its limit', () => {
+  const job = (id: string, name: string, state: 'running' | 'queued' | 'done', start: number | null, end: number | null = null) =>
+    ({ id, name, state, raw: state.toUpperCase(), submit: NOW - 9000, start, end, limit: 7200, reason: '', tasks: 1, tasksDone: 0, gpus: 1 });
+  const jobs = Object.fromEntries([
+    job('5001', 'nabla-s41', 'done', NOW - 9000, NOW - 7800), job('5002', 'nabla-s42', 'done', NOW - 7000, NOW - 5600),
+    job('5003', 'nabla-s43', 'running', NOW - 600), job('5004', 'nabla-s44', 'running', NOW - 600), job('5005', 'nabla-s45', 'queued', null),
+    job('5006', 'nabla-s46', 'queued', null), job('5007', 'other', 'running', NOW - 600), job('5008', 'nabla-s48', 'running', NOW - 3000),
+    job('5009', 'nabla-s49', 'running', NOW - 600), job('5010', 'wrap', 'running', NOW - 600), job('5011', 'wrap', 'done', NOW - 9000, NOW - 7800),
+  ].map((j) => [j.id, j]));
+  const subs = Object.keys(jobs).map((jobId) => ({ jobId, at: NOW - 9000, cmd: 'ssh kuma sbatch', name: 'x', ssh: null, wrapper: null, target: 'ssh kuma' }));
+  const panel = assemble({
+    now: NOW, span: 8, before: 12, after: 24, recent: 6, track: 240, rules: RULES, board: null, colors: {}, notices: [],
+    threads: [
+      { workspaceId: 'W', title: 't', surfaceId: null, refs: [], subs, etas: { 5004: { at: NOW - 900, run: 4000 }, 5006: { at: NOW - 60, run: 900 }, 5009: { at: NOW - 60, done: NOW + 99999 } } },
+      { workspaceId: 'W2', title: 'checks on it', surfaceId: null, refs: [], subs: [], etas: { 5004: { at: NOW - 60, done: NOW + 1000 } } },
+    ],
+    polls: { Kuma: { at: NOW, okAt: NOW, error: null, jobs } },
+  });
+  const of = (id: string) => {
+    const j = panel.threads[0]!.jobs.find((x) => x.jobId === id)!;
+    return [j.basis, j.state === 'queued' ? j.duration : j.end - NOW, j.saidAt === null ? null : j.saidAt - NOW];
+  };
+  assert.equal(pastRun(jobs['5003']!, Object.values(jobs)), 1300);
+  assert.deepEqual(of('5003'), ['past', 700, null]);
+  assert.deepEqual(of('5004'), ['estimate', 1000, -60], 'the latest word, from another thread');
+  assert.deepEqual(of('5005'), ['past', 1300, null]);
+  assert.deepEqual(of('5006'), ['estimate', 900, -60]);
+  assert.deepEqual(of('5007'), ['limit', 6600, null], 'no past runs');
+  assert.deepEqual(of('5008'), ['limit', 4200, null], 'it outlasted the past runs');
+  assert.deepEqual(of('5009'), ['limit', 6600, null], 'never past the limit');
+  assert.deepEqual(of('5010'), ['limit', 6600, null], 'jobs nobody named are not alike');
+});
+
+test('a job and its one cockpit run share the ETA; progress measured since outranks it', () => {
+  const b = (updatedAt: number) => parseBoard({ ideas: [{ id: 'i', slug: 'i', title: 'I', experiments: [
+    { id: 'r', title: 'the run', status: 'running', runningSince: (NOW - 7200) * 1000, timings: { estimateMin: 240 }, system: { provider: 'CSCS clariden', notes: 'job 3722338' }, progress: { pct: 0.5, updatedAt: updatedAt * 1000 } },
+  ] }] }, 'https://c');
+  const jobs = { '3722338': { id: '3722338', name: 'x', state: 'running' as const, raw: 'RUNNING', submit: NOW - 7200, start: NOW - 7200, end: null, limit: 86400, reason: '', tasks: 1, tasksDone: 0, gpus: 1 } };
+  const ends = (updatedAt: number) => assemble({
+    now: NOW, span: 8, before: 12, after: 24, recent: 6, track: 240, rules: RULES, board: b(updatedAt), colors: {}, notices: [],
+    threads: [{ workspaceId: 'W', title: 't', surfaceId: null, refs: [{ target: 'I', experiment: 'the run', at: NOW - 100 }], etas: { 3722338: { at: NOW - 1800, done: NOW + 500 } },
+      subs: [{ jobId: '3722338', at: NOW - 7200, cmd: 'cscs.sh sbatch', name: 'x', ssh: null, wrapper: null, target: 'cscs' }] }],
+    polls: { CSCS: { at: NOW, okAt: NOW, error: null, jobs } },
+  }).threads[0]!.jobs.map((j) => [j.key.split(':')[0], j.saidAt !== null]);
+  assert.ok(ends(NOW - 3600).length && ends(NOW - 3600).every(([, said]) => said));
+  assert.ok(ends(NOW).every(([, said]) => !said));
+});
+
+test('the ETA hook speaks up after a submission only', () => {
+  const hook = (e: object) => spawnSync('sh', [path.join(import.meta.dirname, '../scripts/eta-hook.sh')], { input: JSON.stringify(e), encoding: 'utf8' });
+  const bash = (command: string, stdout: string, more = {}) => ({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command }, tool_response: { stdout, stderr: '' }, ...more });
+  const said = hook(bash(`ssh jed "cd x && sbatch a.sbatch"`, 'Submitted batch job 4208449\n'));
+  const out = JSON.parse(said.stdout).hookSpecificOutput;
+  assert.equal(out.hookEventName, 'PostToolUse');
+  assert.match(out.additionalContext, /ETA 4208449: ~25 min run/);
+  for (const e of [bash('ls', 'x'), bash('grep -rn sbatch .', 'Submitted batch job 4208449'), bash('sbatch a.sh', 'sbatch: error: no'), bash('sbatch a.sh', 'Submitted batch job 4208449', { agent_id: 'a1' })]) {
+    const r = hook(e);
+    assert.deepEqual([r.status, r.stdout], [0, '']);
+  }
+  const bad = spawnSync('sh', [path.join(import.meta.dirname, '../scripts/eta-hook.sh')], { input: 'sbatch not json', encoding: 'utf8' });
+  assert.deepEqual([bad.status, bad.stdout], [0, '']);
 });
 
 test('a renewed certificate clears its warning without waiting', () => {
@@ -523,7 +627,7 @@ test('history: partition load from sinfo and squeue counts, kept as JSON lines a
 });
 
 test('lanes: no allocation known leaves unclaimed lanes empty; lanes numbered from 1 shift down', () => {
-  const run = (key: string): PanelJob => ({ key, name: key, cluster: 'X', group: 'g', state: 'running', start: 100, last: null, end: 200, duration: 100, basis: null, jobId: null, note: '', description: '', surfaceId: null, url: null });
+  const run = (key: string): PanelJob => ({ key, name: key, cluster: 'X', group: 'g', state: 'running', start: 100, last: null, end: 200, duration: 100, basis: null, saidAt: null, jobId: null, note: '', description: '', surfaceId: null, url: null });
   const empty = pack([{ cluster: 'X', alloc: null, gpus: 4, runs: [{ job: run('r1'), lane: 1 }] }], 150, 'X');
   assert.deepEqual(empty.bars.map((b) => [b.key, b.lane]), [['r1', 1]]);
   const oneBased = pack([{ cluster: 'X', alloc: run('alloc'), gpus: 4, runs: [1, 2, 3, 4].map((l) => ({ job: run(`r${l}`), lane: l })) }], 150, 'X');

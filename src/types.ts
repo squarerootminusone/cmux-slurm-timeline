@@ -22,9 +22,12 @@ export interface PanelJob {
   end: number;
   /** Seconds; used to draw a queued job that has no start estimate. */
   duration: number;
-  /** What `end` and `duration` rest on: the job's time limit (an upper bound), an estimate (progress
-      or a planned run time), or null = a guess, only good for drawing. */
-  basis: 'limit' | 'estimate' | null;
+  /** What `end` and `duration` rest on: the job's time limit (an upper bound), an estimate (the
+      thread's, progress, or a planned run time), how long jobs like it ran before, or null = a guess,
+      only good for drawing. */
+  basis: 'limit' | 'estimate' | 'past' | null;
+  /** When the thread gave that estimate; null = it did not. */
+  saidAt: number | null;
   /** Slurm job id (allocation), when known. */
   jobId: string | null;
   /** What a queued job waits on, or why it ended. Short. */
