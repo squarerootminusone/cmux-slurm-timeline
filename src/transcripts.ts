@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { etasIn, type SaidEta } from './eta.ts';
 
 /* Incremental reader for Claude Code and Codex transcripts (JSONL). It keeps a byte offset per file
@@ -276,6 +278,32 @@ export function sbatchTarget(cmd: string): { target: string; ssh: string[] | nul
   return { target: head.join(' '), ssh: null };
 }
 
+const ESCAPE = /[.*+?^${}()|[\]\\]/g;
+
+/* Ids in lines shaped like an `echo` of variables the command set from sbatch (`C=$(sbatch …)`). */
+function echoedIds(cmd: string, result: string): string[] {
+  const vars = new Set([...cmd.matchAll(/\b([A-Za-z_]\w*)=\\?\$\([^()]*?\bsbatch\b/g)].map((m) => m[1]!));
+  if (!vars.size) return [];
+  const shapes: RegExp[] = [];
+  for (const e of cmd.matchAll(/\becho\s+(?:-[neE]+\s+)?([^;&|\n<>]*)/g)) {
+    let re = '';
+    let mine = false;
+    for (const part of e[1]!.replace(/\\*["']/g, '').trim().split(/(\\?\$\{?[A-Za-z_]\w*\}?)/)) {
+      const v = /^\\?\$\{?([A-Za-z_]\w*)\}?$/.exec(part);
+      if (!v) re += part.replace(ESCAPE, '\\$&').replace(/\s+/g, '\\s+');
+      else if (vars.has(v[1]!)) {
+        re += '(\\d{3,})(?:;[\\w.-]+)?';
+        mine = true;
+      } else re += '\\S*';
+    }
+    if (mine) shapes.push(new RegExp(`^\\s*${re}\\s*$`));
+  }
+  const ids: string[] = [];
+  for (const line of result.split('\n')) if (line.length <= 300)
+    for (const shape of shapes) ids.push(...(shape.exec(line)?.slice(1) ?? []));
+  return ids;
+}
+
 /* Job ids a tool result reports for a command that ran sbatch. When the command as a whole failed
    (a `tail` or `grep` after the sbatch, a timeout), only sbatch's own "Submitted batch job N"
    counts, not the looser bare-number reading of --parsable output. */
@@ -288,6 +316,9 @@ export function jobIdsIn(cmd: string, result: string, failed = false): string[] 
     // itself writes count, so a squeue listing or other numbers in the output do not.
     for (const m of result.matchAll(/(?:^|[\s,;(])([A-Za-z_][\w-]*)[=:](\d{3,})(?:;[\w.-]+)?(?=$|[\s,;)"'])/gm))
       if (cmd.includes(`${m[1]}=`) || cmd.includes(`${m[1]}:`)) ids.push(m[2]!);
+    // `C=$(sbatch --parsable …); J=$(… sbatch …); echo check $C job $J` prints `check 4209337 job 4209339`:
+    // a whole output line in the shape of an echo of variables set from sbatch.
+    ids.push(...echoedIds(cmd, result));
   }
   return [...new Set(ids)].slice(0, 64);
 }
@@ -379,7 +410,7 @@ function handle(line: string, st: TranscriptState): void {
     } else if (b.type === 'tool_result' && b.tool_use_id && st.pending[b.tool_use_id]) {
       const p = st.pending[b.tool_use_id]!;
       delete st.pending[b.tool_use_id];
-      const text = textOf(b.content);
+      const text = fullOutput(textOf(b.content));
       if (b.is_error) {
         noteSubmission(p.cmd, text, at, st, true, p.description);
         continue;
@@ -391,6 +422,21 @@ function handle(line: string, st: TranscriptState): void {
         if (st.background.length > MAX_BACKGROUND) st.background.splice(0, st.background.length - MAX_BACKGROUND);
       } else noteSubmission(p.cmd, text, at, st, false, p.description);
     }
+  }
+}
+
+/* A long result is saved to a file, and the transcript holds only "<persisted-output> … Full output
+   saved to: <file>" and a preview. Read the file (Claude's own, under ~/.claude) when it is there. */
+export function fullOutput(text: string, root = path.join(os.homedir(), '.claude')): string {
+  const m = /^\s*<persisted-output>[^]*?Full output saved to: (\S+\.txt)\b/.exec(text);
+  if (!m) return text;
+  const file = path.resolve(m[1]!);
+  if (!file.startsWith(path.resolve(root) + path.sep)) return text;
+  try {
+    if (fs.statSync(file).size > MAX_BACKGROUND_BYTES) return text;
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return text;
   }
 }
 

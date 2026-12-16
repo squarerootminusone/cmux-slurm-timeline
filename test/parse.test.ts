@@ -12,7 +12,7 @@ import { HISTORY_HOURS } from '../src/zoom.ts';
 import { appendHistory, readHistory, toCsv } from '../src/history.ts';
 import { lanesFor, laneUse, optionOf, parseInfo, parseTest, testQuery } from '../src/queues.ts';
 import { followersIn, gpusIn, limitSeconds, liveness, parseQuery, QUERY_SPLIT, stateOf } from '../src/slurm.ts';
-import { jobIdsIn, jobNameOf, runsSbatch, sbatchTarget, scanTranscript, shellWords, sshPrefix, stripHeredocs, wrapperOf } from '../src/transcripts.ts';
+import { fullOutput, jobIdsIn, jobNameOf, runsSbatch, sbatchTarget, scanTranscript, shellWords, sshPrefix, stripHeredocs, wrapperOf } from '../src/transcripts.ts';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -764,4 +764,28 @@ test('a job says what it is for and names the terminal of the agent that submitt
   });
   assert.deepEqual(panel.threads[0]!.jobs.map((j) => [j.jobId, j.description, j.surfaceId]),
     [['3713994', 'Submit the profile job', 'S1'], ['4242', 'Repeats A on two nodes', null]], 'a cockpit run that names the job describes it');
+});
+
+test('ids echoed after a label, in the shape of the echo', () => {
+  const cmd = `T=170 cscs.sh "cd \\$R2; grep -v '^$' logs/o-abscheck5-4209176.out; C=\\$(sbatch --parsable a.sbatch); `
+    + `J=\\$(ARMS=x TASKO=' ' sbatch --parsable --dependency=afterok:\\$C b.sbatch); echo check \\$C job \\$J; squeue -u me"`;
+  const out = 'job 4209176 nid006794 16:21:18 code=fc0b339\ncheck 4209337 job 4209339\nJOBID NAME\n4209075 nabla-s43v PENDING';
+  assert.deepEqual(jobIdsIn(cmd, out), ['4209337', '4209339']);
+  assert.deepEqual(jobIdsIn('A=$(sbatch --parsable x.sh); echo "$A"', '4100001\n'), ['4100001']);
+  assert.deepEqual(jobIdsIn('A=$(sbatch --parsable x.sh); B=$(sbatch --parsable y.sh); echo $A $B', '4100001 4100002\n'), ['4100001', '4100002']);
+  // Not an echo of an sbatch variable: nothing.
+  assert.deepEqual(jobIdsIn('N=$(nproc); sbatch --parsable x.sh >/dev/null; echo cores $N', 'cores 288\n'), []);
+});
+
+test('a long result saved to a file is read from the file', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cj-root-'));
+  const file = path.join(root, 'projects', 'p', 's', 'tool-results', 'b1.txt');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'tar: Ignoring unknown extended header keyword\n'.repeat(1000) + '4209357\nJOBID NAME\n');
+  const shown = `<persisted-output>\nOutput too large (51.7KB). Full output saved to: ${file}\n\nPreview (first 2KB):\ntar: Ignoring`;
+  assert.deepEqual(jobIdsIn('sbatch --parsable --job-name=o-isaacref x.sbatch', fullOutput(shown, root)), ['4209357']);
+  // Elsewhere than under the root, or gone: the preview as it is.
+  assert.equal(fullOutput(shown, path.join(root, 'other')), shown);
+  fs.rmSync(file);
+  assert.equal(fullOutput(shown, root), shown);
 });
