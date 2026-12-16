@@ -43,8 +43,23 @@ function clock(at: number, hours: number, minutes: number, day: string | undefin
   return Math.floor(d.getTime() / 1000);
 }
 
-// Ids are whole digit runs with a separator between them: a line with no colon must fail fast.
-const LINE = /^[\s>*_`-]*ETA[\s*_`]+(?:jobs?\s+)?(#?\d{3,}(?!\d)(?:[\s,&*_`]+(?:and\s+)?#?\d{3,}(?!\d))*)[\s*_`]*:[\s*_`]*(.+)$/gim;
+// Ids are whole digit runs, or ranges of them (296150–296154), with a separator between them: a line
+// with no colon must fail fast. What they are may follow in brackets before the colon.
+const ID = String.raw`#?\d{3,}(?!\d)(?:\s*[-–]\s*#?\d{3,}(?!\d))?`;
+const LINE = new RegExp(
+  String.raw`^[\s>*_\`-]*ETA[\s*_\`]+(?:jobs?\s+)?(${ID}(?:[\s,&*_\`]+(?:and\s+)?${ID})*)[\s*_\`]*(?:\([^()\n]{0,200}\)[\s*_\`]*)?:[\s*_\`]*(.+)$`, 'gim');
+const MAX_RANGE = 200;
+
+/** The ids of "296139, 296150–296154": each one of a range, unless it is implausibly long. */
+function idsOf(list: string): string[] {
+  const ids: string[] = [];
+  for (const m of list.matchAll(/(\d{3,})(?:\s*[-–]\s*#?(\d{3,}))?/g)) {
+    const [a, b] = [Number(m[1]), Number(m[2] ?? m[1])];
+    if (b > a && b - a <= MAX_RANGE && m[1]!.length === m[2]!.length) for (let i = a; i <= b; i++) ids.push(String(i));
+    else ids.push(m[1]!, ...(m[2] ? [m[2]] : []));
+  }
+  return ids;
+}
 const RUN = new RegExp(String.raw`((?:${DURATION}[\s,]*(?:and\s+)?)+)\s*(?:run\b|total\b)`, 'i');
 const DONE = new RegExp(
   String.raw`\bdone\b[^\d\n(]{0,12}?(?:(sun|mon|tue|wed|thu|fri|sat)[a-z]*\s+)?(\d{1,2}\s+(?:${MONTHS.join('|')})[a-z]*\s+)?(\d{1,2}):(\d{2})\b`, 'i');
@@ -59,7 +74,7 @@ export function etasIn(text: string, at: number): Record<string, SaidEta> {
     const t = DONE.exec(rest);
     const done = t ? clock(at, Number(t[3]), Number(t[4]), t[1], t[2]) : undefined;
     if (run === undefined && done === undefined) continue;
-    for (const id of m[1]!.match(/\d{3,}/g)!) out[id] = { at, ...(run !== undefined && { run }), ...(done !== undefined && { done }) };
+    for (const id of idsOf(m[1]!)) out[id] = { at, ...(run !== undefined && { run }), ...(done !== undefined && { done }) };
   }
   return out;
 }

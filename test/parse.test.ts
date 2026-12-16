@@ -12,7 +12,7 @@ import { HISTORY_HOURS } from '../src/zoom.ts';
 import { appendHistory, readHistory, toCsv } from '../src/history.ts';
 import { lanesFor, laneUse, optionOf, parseInfo, parseTest, testQuery } from '../src/queues.ts';
 import { followersIn, gpusIn, limitSeconds, liveness, parseQuery, QUERY_SPLIT, stateOf } from '../src/slurm.ts';
-import { fullOutput, jobIdsIn, jobNameOf, runsSbatch, sbatchTarget, scanTranscript, shellWords, sshPrefix, stripHeredocs, wrapperOf } from '../src/transcripts.ts';
+import { fullOutput, jobIdsIn, jobNameOf, submitterOf, runsSbatch, sbatchTarget, scanTranscript, shellWords, sshPrefix, stripHeredocs, wrapperOf } from '../src/transcripts.ts';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -788,4 +788,46 @@ test('a long result saved to a file is read from the file', () => {
   assert.equal(fullOutput(shown, path.join(root, 'other')), shown);
   fs.rmSync(file);
   assert.equal(fullOutput(shown, root), shown);
+});
+
+test('ETA lines with id ranges and what they are in brackets before the colon', () => {
+  const at = Date.parse('2026-12-16T15:43:00Z') / 1000;
+  const said = etasIn('ETA 296147, 296150–296154 (uniform limit, limits plus feed-forward): ~120 min run, queued\n'
+    + 'ETA 296015-296017 (remaining seeds): ~2 h run, done ~18:00 (measured)', at);
+  assert.deepEqual(Object.keys(said).sort(), ['296015', '296016', '296017', '296147', '296150', '296151', '296152', '296153', '296154']);
+  assert.equal(said['296152']!.run, 7200);
+  assert.equal(said['296016']!.done, new Date(2026, 11, 16, 18, 0).getTime() / 1000);
+  // A range of different lengths, or too long, is its two ends only.
+  assert.deepEqual(Object.keys(etasIn('ETA 4100–410000: ~5 min run', at)).sort(), ['4100', '410000']);
+  const slow = 'ETA ' + Array.from({ length: 60 }, (_, i) => `${300000 + i}–${300100 + i}`).join(', ') + ' and no colon';
+  const t0 = performance.now();
+  etasIn(slow, at);
+  assert.ok(performance.now() - t0 < 100);
+});
+
+test('a script of the thread that submits, called directly, by a variable, or in $( )', () => {
+  const files: Record<string, string> = {
+    '/w/damping/lyra/train.sh': '#!/bin/bash\n# no sbatch here\n$(dirname $0)/sub.sh $N normal 02:15:00 "$C"\n',
+    '/w/damping/lyra/sub.sh': 'K="ssh -i k me@lyra.hpc.epfl.ch"\nprintf %s "$4" | $K "sbatch --parsable --job-name=$1 job.sbatch" | grep -E "^[0-9]+$"\n',
+    '/w/damping/lyra/ly.sh': 'ssh me@lyra.hpc.epfl.ch "$@"\n',
+  };
+  const read = (p: string) => files[p] ?? null;
+  const direct = submitterOf('for s in 0 1 2; do\n damping/lyra/train.sh learned $s "a|b"\ndone', '/w', read)!;
+  assert.equal(direct.script, '/w/damping/lyra/train.sh');
+  assert.match(direct.body, /lyra\.hpc\.epfl\.ch/);
+  assert.deepEqual(jobIdsIn('damping/lyra/train.sh learned 0\n' + direct.body, '296138\n296139\n', false, direct.names), ['296138', '296139']);
+  const cmd = 'cd /w; T=damping/lyra/train2g.sh; for s in 0 1; do echo "fit $s $($T fit $s "$CAP|$GAIN")"; done';
+  files['/w/damping/lyra/train2g.sh'] = files['/w/damping/lyra/train.sh']!;
+  const byVar = submitterOf(cmd, undefined, read)!;
+  assert.deepEqual(byVar.names, ['$T']);
+  assert.deepEqual(jobIdsIn(`${cmd}\n${byVar.body}`, 'fit 0 296015\nfit 1 296019\n123456 other\n', false, byVar.names), ['296015', '296019']);
+  // Read, checked or run without submitting: not a submission.
+  assert.equal(submitterOf('cat damping/lyra/train.sh; bash -n damping/lyra/sub.sh', '/w', read), null);
+  assert.equal(submitterOf('damping/lyra/ly.sh "squeue -u me"', '/w', read), null);
+  assert.equal(submitterOf('damping/lyra/train.sh learned 0', undefined, read), null);
+});
+
+test('an echo with escaped quotes inside a quoted remote command', () => {
+  const cmd = 'cscs.sh "cd x; echo \\"start\\"; J=\\$(sbatch --parsable a.sbatch | tail -1); echo \\"job \\$J\\"; squeue -j \\$J" 2>&1 | grep -v X';
+  assert.deepEqual(jobIdsIn(cmd, 'start\njob 283912\nPENDING 0:00\n'), ['283912']);
 });

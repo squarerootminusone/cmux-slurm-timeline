@@ -17,6 +17,8 @@ Hover a job to see what it is for; click it to go to the Claude thread that subm
 - Each `sbatch` in a transcript gives a job id (`Submitted batch job N`, a `--parsable` id) and a
   cluster: the ssh host or wrapper script that ran it, matched against `clusters` in
   `~/.config/cmux-jobs/config.json`. Wrapper scripts are not run to poll unless `"trustWrappers": true`.
+  A thread's own script that runs sbatch (`damping/lyra/train.sh …`) counts too, its cluster read from
+  the script's ssh lines; so does a long result Claude Code saved to a file.
 - It asks each cluster about those ids over ssh with `sacct` and `squeue` (read-only). Jobs that
   wait on one of yours (`afterok:N`) join the same thread.
 - A job's ETA is what its thread last said on a line of its own (`ETA 4208449: ~25 min run, done ~16:40`),

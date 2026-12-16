@@ -45,7 +45,7 @@ interface State {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VIEW = path.join(HERE, '..', 'dist', 'view.js');
 
-const STATE_VERSION = 16;
+const STATE_VERSION = 17;
 
 function loadState(): State {
   const fresh: State = {

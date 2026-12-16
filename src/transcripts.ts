@@ -35,6 +35,16 @@ interface Pending {
   kind: 'sbatch';
   cmd: string;
   description?: string;
+  /** The local script that submitted, when the command itself never says sbatch. */
+  via?: Submitter;
+}
+
+export interface Submitter {
+  script: string;
+  /** The code (comments dropped) of it and of the scripts it calls, down to the one that runs sbatch. */
+  body: string;
+  /** How the command calls the scripts that submit (`damping/lyra/train.sh`, `$T`). */
+  names: string[];
 }
 
 export interface TranscriptState {
@@ -53,6 +63,7 @@ interface Background {
   file: string;
   cmd: string;
   description?: string;
+  via?: Submitter;
   at: number;
   /** Bytes of the file already read for ids. */
   size: number;
@@ -280,21 +291,33 @@ export function sbatchTarget(cmd: string): { target: string; ssh: string[] | nul
 
 const ESCAPE = /[.*+?^${}()|[\]\\]/g;
 
-/* Ids in lines shaped like an `echo` of variables the command set from sbatch (`C=$(sbatch …)`). */
-function echoedIds(cmd: string, result: string): string[] {
+// `$( … )`, one level of brackets inside; plain text never starts one, so a failed match is linear.
+const SUBST = String.raw`\$\((?:[^()]|\([^()]*\))*\)`;
+// An echo's words, read from where it starts; a quote with no partner on its line ends them.
+const ECHO_ARGS = new RegExp(String.raw`(?:-[neE]+\s+)?((?:${SUBST}|"(?:${SUBST}|[^"\\$\n]|\\.|\$(?!\())*"|'[^'\n]*'|\\.|[^;&|\n<>"'()$\\]|\$(?!\())*)`, 'y');
+const PART = new RegExp(String.raw`(${SUBST}|\\?\$\{?[A-Za-z_]\w*\}?)`);
+
+/* Ids in lines shaped like an `echo` of what sbatch printed: a variable set from it
+   (`C=$(sbatch …)`), or a `$( … )` that runs sbatch or a script that submits (`$($T fit 0)`). */
+function echoedIds(cmd: string, result: string, submitters: string[] = []): string[] {
   const vars = new Set([...cmd.matchAll(/\b([A-Za-z_]\w*)=\\?\$\([^()]*?\bsbatch\b/g)].map((m) => m[1]!));
-  if (!vars.size) return [];
+  const submits = (inner: string) => /\bsbatch\b/.test(inner) || submitters.some((n) => inner === n || inner.startsWith(`${n} `));
+  if (!vars.size && !submitters.length && !/\$\([^)]*\bsbatch\b/.test(cmd)) return [];
   const shapes: RegExp[] = [];
-  for (const e of cmd.matchAll(/\becho\s+(?:-[neE]+\s+)?([^;&|\n<>]*)/g)) {
+  for (const at of cmd.matchAll(/\becho\s+/g)) {
+    ECHO_ARGS.lastIndex = at.index + at[0].length;
+    const e = ECHO_ARGS.exec(cmd);
+    if (!e) continue;
     let re = '';
     let mine = false;
-    for (const part of e[1]!.replace(/\\*["']/g, '').trim().split(/(\\?\$\{?[A-Za-z_]\w*\}?)/)) {
+    for (const part of e[1]!.trim().split(PART)) {
       const v = /^\\?\$\{?([A-Za-z_]\w*)\}?$/.exec(part);
-      if (!v) re += part.replace(ESCAPE, '\\$&').replace(/\s+/g, '\\s+');
-      else if (vars.has(v[1]!)) {
+      const sub = !v && part.startsWith('$(') ? part.slice(2, -1).replace(/\\*["']/g, '').trim() : null;
+      if (v ? vars.has(v[1]!) : sub !== null && submits(sub)) {
         re += '(\\d{3,})(?:;[\\w.-]+)?';
         mine = true;
-      } else re += '\\S*';
+      } else if (v || sub !== null) re += '\\S*';
+      else re += part.replace(/\\*["']/g, '').replace(ESCAPE, '\\$&').replace(/\s+/g, '\\s+');
     }
     if (mine) shapes.push(new RegExp(`^\\s*${re}\\s*$`));
   }
@@ -307,7 +330,7 @@ function echoedIds(cmd: string, result: string): string[] {
 /* Job ids a tool result reports for a command that ran sbatch. When the command as a whole failed
    (a `tail` or `grep` after the sbatch, a timeout), only sbatch's own "Submitted batch job N"
    counts, not the looser bare-number reading of --parsable output. */
-export function jobIdsIn(cmd: string, result: string, failed = false): string[] {
+export function jobIdsIn(cmd: string, result: string, failed = false, submitters: string[] = []): string[] {
   const ids = [...result.matchAll(/Submitted batch job (\d+)/g)].map((m) => m[1]!);
   if (!failed && /sbatch\b[^\n]*--parsable/.test(cmd)) {
     // A bare id per line, as --parsable prints it.
@@ -318,7 +341,7 @@ export function jobIdsIn(cmd: string, result: string, failed = false): string[] 
       if (cmd.includes(`${m[1]}=`) || cmd.includes(`${m[1]}:`)) ids.push(m[2]!);
     // `C=$(sbatch --parsable …); J=$(… sbatch …); echo check $C job $J` prints `check 4209337 job 4209339`:
     // a whole output line in the shape of an echo of variables set from sbatch.
-    ids.push(...echoedIds(cmd, result));
+    ids.push(...echoedIds(cmd, result, submitters));
   }
   return [...new Set(ids)].slice(0, 64);
 }
@@ -332,13 +355,69 @@ export function jobNameOf(cmd: string): string {
   return script ? script[1]! : 'sbatch job';
 }
 
-function noteSubmission(command: string, output: string, at: number, st: TranscriptState, failed = false, description?: string): void {
+const sshLines = (body: string) => body.split('\n').filter((l) => /\bssh\b/.test(l)).join('\n').slice(0, 1000);
+
+/* A script of the thread's own that submits (`damping/lyra/train.sh learned 0 …`, which calls
+   `$(dirname $0)/sub.sh`, which runs sbatch over ssh), run by a command that never says sbatch:
+   at command position, in `$( … )`, or through a variable (`T=…/train2g.sh; $($T fit 0)`).
+   Relative paths are from the transcript's cwd, or from a `cd` that starts the command. */
+const CALL = /(?:^|[;&|(\n]|\$\(|\b(?:do|then|else)\s)\s*(?:[A-Za-z_]\w*=(?:"[^"\n]*"|'[^'\n]*'|[^\s"';&|]*)\s+)*(?:(?:ba|z)?sh\s+)?(\$\{?[A-Za-z_]\w*\}?|[\w./~-]+\.sh)(?=[\s)"';&|]|$)/g;
+
+export function submitterOf(cmd: string, cwd: string | undefined, read: (p: string) => string | null = readSmall): Submitter | null {
+  const code = stripHeredocs(cmd);
+  const cd = /^\s*cd\s+([^\s;&|]+)/.exec(code)?.[1]?.replace(/^~(?=\/)/, os.homedir());
+  const dir = cd?.startsWith('/') ? cd : cd && cwd ? path.resolve(cwd, cd) : cwd;
+  const vars = new Map([...code.matchAll(/(?:^|[\s;&|(])([A-Za-z_]\w*)=([\w./~-]+\.sh)(?=[\s;&|)]|$)/g)].map((m) => [m[1]!, m[2]!]));
+  let script: string | null = null;
+  const bodies: string[] = [];
+  const names: string[] = [];
+  for (const m of code.matchAll(CALL)) {
+    const written = m[1]!;
+    const w = written.startsWith('$') ? vars.get(written.replace(/^\$\{?|\}$/g, '')) : written;
+    if (!w) continue;
+    const file = w.startsWith('/') ? w : w.startsWith('~/') ? path.join(os.homedir(), w.slice(2)) : dir ? path.resolve(dir, w) : null;
+    const body = file && submits(file, read, 2);
+    if (!body) continue;
+    script ??= file;
+    if (!bodies.includes(body)) bodies.push(body);
+    if (!names.includes(written)) names.push(written);
+  }
+  return script ? { script, body: bodies.join('\n').slice(0, 40_000), names } : null;
+}
+
+/* The code of a script that runs sbatch, or calls one beside it (`$(dirname "$0")/sub.sh`) that does. */
+function submits(file: string, read: (p: string) => string | null, depth: number): string | null {
+  const text = read(file);
+  if (!text) return null;
+  const code = text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  if (/(^|[\s;&|($"'])sbatch\b/.test(code)) return code.slice(0, 20_000);
+  if (!depth) return null;
+  for (const m of code.matchAll(/(?:\$\(dirname\s+"?\$\{?0\}?"?\)|\$\{0%\/\*\}|\$\(dirname\s+"?\$\{?BASH_SOURCE(?:\[0\])?\}?"?\))\/([\w.-]+\.sh)\b|(?:^|[\s;&|(])(\/[\w./-]+\.sh)\b/gm)) {
+    const inner = submits(m[1] ? path.join(path.dirname(file), m[1]) : m[2]!, read, depth - 1);
+    if (inner) return `${code}\n${inner}`.slice(0, 20_000);
+  }
+  return null;
+}
+
+function noteSubmission(command: string, output: string, at: number, st: TranscriptState, failed = false, description?: string, by?: Submitter): void {
+  if (by) {
+    const ids = jobIdsIn(`${command}\n${by.body}`, output, failed, by.names);
+    if (!ids.length) return;
+    // The cluster comes from the scripts' ssh lines; the name from sacct.
+    const sub = { at, cmd: stripHeredocs(command).slice(0, 600), name: path.basename(by.script, '.sh'), description, ssh: null, wrapper: by.script, via: sshLines(by.body) || null, target: '' };
+    for (const jobId of ids) {
+      st.subs = st.subs.filter((s) => s.jobId !== jobId);
+      st.subs.push({ jobId, ...sub });
+    }
+    if (st.subs.length > MAX_SUBS) st.subs.splice(0, st.subs.length - MAX_SUBS);
+    return;
+  }
   const ids = jobIdsIn(command, output, failed);
   if (!ids.length) return;
   const { target, ssh } = sbatchTarget(command);
   // The script that ran the sbatch, not another one earlier in the command (a sync, a setup).
   const wrapper = ssh ? null : wrapperOf(target);
-  const via = wrapper ? (readSmall(wrapper) ?? '').split('\n').filter((l) => /\bssh\b/.test(l)).join('\n').slice(0, 1000) : null;
+  const via = wrapper ? sshLines(readSmall(wrapper) ?? '') : null;
   const name = jobNameOf(command);
   const cmd = stripHeredocs(command).slice(0, 600);
   for (const jobId of ids) {
@@ -381,7 +460,7 @@ function handleCodex(item: CodexItem, at: number, st: TranscriptState): void {
 }
 
 function handle(line: string, st: TranscriptState): void {
-  let row: { type?: string; timestamp?: string; message?: { content?: unknown }; payload?: { type?: string; item?: CodexItem; role?: string; content?: unknown } };
+  let row: { type?: string; timestamp?: string; cwd?: string; message?: { content?: unknown }; payload?: { type?: string; item?: CodexItem; role?: string; content?: unknown } };
   try {
     row = JSON.parse(line);
   } catch {
@@ -401,26 +480,28 @@ function handle(line: string, st: TranscriptState): void {
   for (const b of content as Block[]) {
     if (b.type === 'tool_use' && b.id && b.name) {
       const input = b.input ?? {};
+      const description = typeof input.description === 'string' ? input.description.slice(0, 300) : undefined;
       if (b.name === 'Bash' && typeof input.command === 'string' && /\bsbatch\b/.test(input.command) && runsSbatch(input.command))
-        st.pending[b.id] = {
-          kind: 'sbatch', cmd: input.command.slice(0, 50_000),
-          description: typeof input.description === 'string' ? input.description.slice(0, 300) : undefined,
-        };
+        st.pending[b.id] = { kind: 'sbatch', cmd: input.command.slice(0, 50_000), description };
+      else if (b.name === 'Bash' && typeof input.command === 'string' && input.command.includes('.sh')) {
+        const via = submitterOf(input.command, row.cwd);
+        if (via) st.pending[b.id] = { kind: 'sbatch', cmd: input.command.slice(0, 50_000), description, via };
+      }
       else if (b.name.startsWith('mcp__cockpit__')) noteCockpit(b.name, input, at, st);
     } else if (b.type === 'tool_result' && b.tool_use_id && st.pending[b.tool_use_id]) {
       const p = st.pending[b.tool_use_id]!;
       delete st.pending[b.tool_use_id];
       const text = fullOutput(textOf(b.content));
       if (b.is_error) {
-        noteSubmission(p.cmd, text, at, st, true, p.description);
+        noteSubmission(p.cmd, text, at, st, true, p.description, p.via);
         continue;
       }
       // "Command running in background with ID: …" or "Command was moved to the background (ID: …) …".
       const bg = /^Command (?:running in|was moved to the) background\b[^\n]*?Output is being written to: (\S+\.output)\b/.exec(text);
       if (bg) {
-        st.background.push({ file: bg[1]!, cmd: p.cmd, description: p.description, at, size: 0 });
+        st.background.push({ file: bg[1]!, cmd: p.cmd, description: p.description, via: p.via, at, size: 0 });
         if (st.background.length > MAX_BACKGROUND) st.background.splice(0, st.background.length - MAX_BACKGROUND);
-      } else noteSubmission(p.cmd, text, at, st, false, p.description);
+      } else noteSubmission(p.cmd, text, at, st, false, p.description, p.via);
     }
   }
 }
@@ -446,6 +527,7 @@ const ETA_LINE = /ETA\W[^\n]{0,20}\d{3}/;
 
 function relevant(line: string, st: TranscriptState): boolean {
   if (line.includes('sbatch') || line.includes('mcp__cockpit__') || line.includes(CODEX_COCKPIT) || ETA_LINE.test(line)) return true;
+  if (line.includes('.sh') && line.includes('"tool_use"')) return true;
   if (!line.includes('tool_result')) return false;
   for (const id of Object.keys(st.pending)) if (line.includes(id)) return true;
   return false;
@@ -476,7 +558,7 @@ export function scanTranscript(file: string, prev: TranscriptState | undefined):
       for (let nl = buf.indexOf(10, start); nl >= 0; nl = buf.indexOf(10, start)) {
         // Cheap byte-level prefilter before decoding: most lines are irrelevant.
         const slice = buf.subarray(start, nl);
-        if (slice.includes('sbatch') || slice.includes('mcp__cockpit__') || slice.includes(CODEX_COCKPIT) || slice.includes('ETA') || (Object.keys(st.pending).length && slice.includes('tool_result'))) {
+        if (slice.includes('sbatch') || slice.includes('mcp__cockpit__') || slice.includes(CODEX_COCKPIT) || slice.includes('ETA') || (slice.includes('.sh') && slice.includes('"tool_use"')) || (Object.keys(st.pending).length && slice.includes('tool_result'))) {
           const line = slice.toString('utf8');
           if (relevant(line, st)) handle(line, st);
         }
@@ -505,7 +587,7 @@ function readBackground(st: TranscriptState): void {
       return false;
     }
     if (size !== b.size && size <= MAX_BACKGROUND_BYTES) {
-      noteSubmission(b.cmd, fs.readFileSync(b.file, 'utf8'), b.at, st, false, b.description);
+      noteSubmission(b.cmd, fs.readFileSync(b.file, 'utf8'), b.at, st, false, b.description, b.via);
       b.size = size;
     }
     return true;
