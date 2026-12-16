@@ -3,7 +3,9 @@
 # (every 30 s), and show the panel in the right sidebar of the current cmux window. Re-run after
 # pulling changes.
 #   scripts/install.sh            install / update
-#   scripts/install.sh --remove   stop the poller and delete the panel
+#   scripts/install.sh --hook     also add scripts/hook.sh to ~/.claude/settings.json (PreToolUse and
+#                                 PostToolUse on Bash), which keeps Claude threads on cbatch, ccancel and ccontrol
+#   scripts/install.sh --remove   stop the poller, delete the panel and the commands, take the hook out
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,9 +19,18 @@ if [[ "${1:-}" == "--remove" ]]; then
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
   rm -f "$PLIST" "$HOME/.config/cmux/sidebars/jobs.js"
   for c in cbatch cqueue ccancel ccontrol; do [[ -L "$HOME/.local/bin/$c" ]] && rm -f "$HOME/.local/bin/$c"; done
+  [[ -f "$HOME/.claude/settings.json" ]] && command -v node >/dev/null && node "$ROOT/src/settings.ts" remove
   echo "Removed the poller and the panel. Config and state stay in ~/.config/cmux-jobs."
   exit 0
 fi
+
+HOOK=0
+for a in "$@"; do
+  case "$a" in
+    --hook) HOOK=1 ;;
+    *) echo "unknown option: $a (use --hook or --remove)" >&2; exit 2 ;;
+  esac
+done
 
 [[ -n "$NODE" ]] || { echo "node not found on PATH" >&2; exit 1; }
 "$NODE" -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>23||(a===23&&b>=6)?0:1)' \
@@ -36,6 +47,10 @@ mkdir -p "$HOME/.config/cmux-jobs" "$(dirname "$PLIST")"
 mkdir -p "$HOME/.local/bin"
 for c in cbatch cqueue ccancel ccontrol; do ln -sf "$ROOT/bin/$c" "$HOME/.local/bin/$c"; done
 command -v cbatch >/dev/null || echo "Add ~/.local/bin to PATH so threads can run cbatch."
+if [[ $HOOK == 1 ]]; then
+  "$NODE" "$ROOT/src/settings.ts" add
+  echo "New Claude Code sessions use the hook; restart running ones to be sure they do."
+fi
 
 # One pass in the foreground first, so a broken config shows here and not only in the log.
 "$NODE" "$ROOT/src/poll.ts"

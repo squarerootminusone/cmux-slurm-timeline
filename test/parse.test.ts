@@ -10,6 +10,7 @@ import { classify, DEFAULT_CLUSTERS, loadConfig, type ClusterRule } from '../src
 import { appendLedger, foldLedger, readLedger, type Submission } from '../src/ledger.ts';
 import { idsInArgs, jobNameIn, parseArgs, shq, submittedIds } from '../src/cli.ts';
 import { bareSlurm, respond } from '../src/hook.ts';
+import { hookCommand, withHook, withoutHook } from '../src/settings.ts';
 import { threadsOf, OTHER_THREAD } from '../src/poll.ts';
 import { nodeHours, parseUsage, SIZES_SPLIT } from '../src/usage.ts';
 import { HISTORY_HOURS } from '../src/zoom.ts';
@@ -548,4 +549,17 @@ test('threads from the ledger: by workspace, newest record names it; jobs record
   ], { Lyra: { '7': '2', '8': '7' } });
   assert.deepEqual(threads.map((t) => [t.workspaceId, t.title, t.surfaceId]), [['A', 'new', 'S2'], [OTHER_THREAD, 'Other jobs', null]]);
   assert.deepEqual(threads[0]!.subs.map((s) => [s.jobId, s.how ?? 'recorded']), [['1', 'recorded'], ['2', 'recorded'], ['7', 'dependency'], ['8', 'dependency']], 'a chain is followed to the end');
+});
+
+test('install --hook adds the hook once, keeps other hooks, and --remove takes only it out', () => {
+  const cmd = '/u/see-slurm-cmux/scripts/hook.sh';
+  const other = { matcher: '*', hooks: [{ type: 'command', command: '/u/other/scripts/hook.sh' }] };
+  const before = { model: 'x', hooks: { PreToolUse: [other], PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/u/cmux-jobs/scripts/eta-hook.sh' }] }] } };
+  const added = withHook(before, cmd);
+  assert.equal(added.model, 'x');
+  assert.deepEqual(added.hooks!.PreToolUse, [other, { matcher: 'Bash', hooks: [{ type: 'command', command: cmd, timeout: 10 }] }]);
+  assert.deepEqual(added.hooks!.PostToolUse, [{ matcher: 'Bash', hooks: [{ type: 'command', command: cmd, timeout: 10 }] }], 'the old eta-hook.sh goes');
+  assert.deepEqual(withHook(added, cmd), added, 'adding again changes nothing');
+  assert.deepEqual(withoutHook(added, cmd).hooks, { PreToolUse: [other] });
+  assert.equal(hookCommand('/a b/scripts/hook.sh'), "'/a b/scripts/hook.sh'");
 });
