@@ -552,7 +552,7 @@ test('threads from the ledger: by workspace, newest record names it; jobs record
 });
 
 test('install --hook adds the hook once, keeps other hooks, and --remove takes only it out', () => {
-  const cmd = '/u/see-slurm-cmux/scripts/hook.sh';
+  const cmd = '/u/cmux-slurm-timeline/scripts/hook.sh';
   const other = { matcher: '*', hooks: [{ type: 'command', command: '/u/other/scripts/hook.sh' }] };
   const before = { model: 'x', hooks: { PreToolUse: [other], PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/u/cmux-jobs/scripts/eta-hook.sh' }] }] } };
   const added = withHook(before, cmd);

@@ -20,7 +20,7 @@ You need macOS with cmux, node 23.6 or newer, and Slurm clusters you can reach w
 1. Install:
 
    ```sh
-   git clone https://github.com/squarerootminusone/see-slurm-cmux.git && cd see-slurm-cmux
+   git clone https://github.com/squarerootminusone/cmux-slurm-timeline.git && cd cmux-slurm-timeline
    scripts/install.sh --hook
    ```
 

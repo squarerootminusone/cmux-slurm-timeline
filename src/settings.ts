@@ -12,7 +12,7 @@ type Settings = { hooks?: Record<string, Group[]> } & Record<string, unknown>;
 
 const EVENTS = ['PreToolUse', 'PostToolUse'] as const;
 /* This repo's hook under any checkout name it is likely to have, and the eta-hook.sh it replaced. */
-const ours = (h: Hook) => /(cmux-jobs|see-slurm-cmux)[^/]*\/scripts\/(eta-)?hook\.sh'?$/.test(h.command ?? '');
+const ours = (h: Hook) => /(cmux-jobs|see-slurm-cmux|cmux-slurm-timeline)[^/]*\/scripts\/(eta-)?hook\.sh'?$/.test(h.command ?? '');
 
 export function hookCommand(script: string): string {
   return /^[\w@%+=:,./-]+$/.test(script) ? script : `'${script.replace(/'/g, `'\\''`)}'`;
