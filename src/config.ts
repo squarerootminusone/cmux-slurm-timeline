@@ -11,7 +11,8 @@ export interface ClusterRule {
   name: string;
   match: string[];
   exec?: string[];
-  /** An ssh certificate whose expiry is worth showing (CSCS-style 24 h certs). */
+  /** An ssh certificate whose expiry is worth showing (CSCS-style 24 h certs). launchd watches the
+      file, so run scripts/install.sh again after changing this. */
   certFile?: string;
   /** Queue lanes to show, replacing the detected lane of the same label ([] args drops it). */
   lanes?: LaneRule[];

@@ -13,7 +13,7 @@ import { scanTranscript, type Submission, type TranscriptState } from './transcr
 import type { PanelData, PanelNotice } from './types.ts';
 
 /* One pass: read threads, scan transcripts, poll schedulers that are due, write the panel.
-   launchd runs it every 30 s; `--watch` loops in the foreground for debugging. */
+   launchd runs it every 30 s and when an ssh certificate changes; `--watch` loops in the foreground for debugging. */
 
 interface State {
   /** Bumped when transcript parsing changes, so the next pass re-reads every transcript. */
@@ -102,13 +102,25 @@ export function withFollowers(subs: Submission[], adopted: Record<string, Record
   return out;
 }
 
+const CERT_TEXT = 'ssh certificate expires';
+
+/** When a certificate file last changed (epoch seconds), 0 if it is not there. */
+function changedAt(file: string | undefined): number {
+  if (!file) return 0;
+  try {
+    return fs.statSync(expandHome(file)).mtimeMs / 1000;
+  } catch {
+    return 0;
+  }
+}
+
 async function certNotice(cluster: string, file: string, now: number): Promise<PanelNotice | null> {
   const r = await run(['ssh-keygen', '-L', '-f', expandHome(file)], 5_000);
   const m = /Valid: from \S+ to (\S+)/.exec(r.out);
   if (!m) return null;
   const until = Math.floor(Date.parse(m[1]!) / 1000);
   if (until - now > 6 * 3600) return null;
-  return { cluster, level: 'warn', text: 'ssh certificate expires', until };
+  return { cluster, level: 'warn', text: CERT_TEXT, until };
 }
 
 export async function pass(cfg: Config, state: State, now = Math.floor(Date.now() / 1000)): Promise<PanelData> {
@@ -185,9 +197,11 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
   for (const c of Object.keys(state.queues)) if (!probes.has(c)) delete state.queues[c];
   const queueProbes = [...probes].map(async ([cluster, exec]) => {
     const q = (state.queues[cluster] ??= { at: 0, okAt: null, error: null, lanes: [] });
-    if (now - q.at < cfg.queueSeconds) return;
+    const rule = cfg.clusters.find((c) => c.name === cluster);
+    // A renewed certificate may be what a failing probe was waiting for: ask again at once.
+    if (now - q.at < cfg.queueSeconds && !(q.error && changedAt(rule?.certFile) >= q.at)) return;
     q.at = now;
-    const res = await pollQueues(exec, cfg.clusters.find((c) => c.name === cluster)?.lanes);
+    const res = await pollQueues(exec, rule?.lanes);
     if ('error' in res) q.error = res.error;
     else {
       Object.assign(q, { okAt: now, error: null, lanes: res.lanes });
@@ -224,7 +238,7 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
         prev.error = null;
         return;
       }
-      const due = now - prev.at >= cfg.pollSeconds || (w.fresh && !prev.error);
+      const due = now - prev.at >= cfg.pollSeconds || (w.fresh && !prev.error) || (!!prev.error && changedAt(rule?.certFile) >= prev.at);
       if (!due) return;
       const exec = execFor(cfg, cluster, w.subs);
       prev.at = now;
@@ -319,20 +333,35 @@ export function shouldWrite(
   return now - prev.writtenAt >= FLUSH_SECONDS;
 }
 
+/** A certificate warning in the last panel is gone: you just renewed it and are looking for that, so
+    this write waits for nothing. Both are `writtenNotices` strings. */
+export function certCleared(prev: string, next: string): boolean {
+  const warned = (s: string) => {
+    const list = (s ? (JSON.parse(s) as unknown[]) : [])[0] as [string, string, string][] | undefined;
+    return new Set((list ?? []).filter((n) => n[1] === CERT_TEXT).map((n) => n[0]));
+  };
+  const still = warned(next);
+  return [...warned(prev)].some((c) => !still.has(c));
+}
+
 /** Seconds since the last key or mouse event; Infinity when macOS will not say, so writes still happen. */
 export function idleFromIoreg(out: string): number {
   const ns = /"HIDIdleTime" = (\d+)/.exec(out)?.[1];
   return ns ? Number(ns) / 1e9 : Infinity;
 }
 
-async function inputPaused(waitMs: number): Promise<boolean> {
+/* Gives up early when `stale` says the panel waiting to be written is out of date. */
+async function inputPaused(waitMs: number, stale: () => boolean): Promise<boolean> {
   const deadline = Date.now() + waitMs;
   for (;;) {
     const idle = idleFromIoreg(spawnSync('ioreg', ['-c', 'IOHIDSystem', '-d', '1', '-r'], { encoding: 'utf8' }).stdout ?? '');
     const short = (IDLE_SECONDS - idle) * 1000;
     if (short <= 0) return true;
     if (Date.now() + short > deadline) return false;
-    await new Promise((r) => setTimeout(r, short));
+    for (const end = Date.now() + short; Date.now() < end; ) {
+      if (stale()) return false;
+      await new Promise((r) => setTimeout(r, Math.min(500, Math.max(0, end - Date.now()))));
+    }
   }
 }
 
@@ -387,7 +416,10 @@ async function waitForLock(maxMs: number): Promise<boolean> {
 async function main(): Promise<void> {
   const cfg = loadConfig();
   const view = fs.readFileSync(VIEW, 'utf8');
+  const certs = () => Math.max(0, ...cfg.clusters.map((c) => changedAt(c.certFile)));
   const once = async () => {
+    const certsBefore = certs();
+    const renewed = () => certs() !== certsBefore;
     const state = loadState();
     const data = await pass(cfg, state);
     const text = renderSidebar(data, view);
@@ -402,9 +434,10 @@ async function main(): Promise<void> {
     // --now: write at once, no waiting for a pause in input (after a change to the panel).
     const force = process.argv.includes('--now');
     const missing = !fs.existsSync(cfg.sidebarFile);
-    const due = missing || force || (hash !== state.written && shouldWrite(state, jobs, notices, viewHash, now));
+    const cleared = certCleared(state.writtenNotices, notices);
+    const due = missing || force || cleared || (hash !== state.written && shouldWrite(state, jobs, notices, viewHash, now));
     state.dueSince = due ? state.dueSince ?? now : null;
-    if (due && (missing || force || now - state.dueSince! >= MAX_DEFER_SECONDS || await inputPaused(IDLE_WAIT_MS))) {
+    if (due && (missing || force || cleared || now - state.dueSince! >= MAX_DEFER_SECONDS || await inputPaused(IDLE_WAIT_MS, renewed))) {
       fs.mkdirSync(path.dirname(cfg.sidebarFile), { recursive: true });
       // In place, not write-and-rename: cmux's hot reload watches the file itself.
       fs.writeFileSync(cfg.sidebarFile, text);
@@ -412,19 +445,21 @@ async function main(): Promise<void> {
     }
     saveState(state);
     if (process.argv.includes('--print')) console.log(JSON.stringify(data, null, 1));
+    return renewed();
   };
   // A manual --now waits for a running pass; launchd's next tick just skips.
-  const locked = async (fn: () => Promise<void>) => {
+  // A certificate renewed during a pass was missed by it: go again (once), not at the next tick.
+  const locked = async () => {
     if (!(await waitForLock(process.argv.includes('--now') ? 90_000 : 0))) return;
     try {
-      await fn();
+      if (await once()) await once();
     } finally {
       unlock();
     }
   };
-  if (!process.argv.includes('--watch')) return locked(once);
+  if (!process.argv.includes('--watch')) return locked();
   for (;;) {
-    await locked(once).catch((e) => console.error(new Date().toISOString(), e));
+    await locked().catch((e) => console.error(new Date().toISOString(), e));
     await new Promise((r) => setTimeout(r, 30_000));
   }
 }

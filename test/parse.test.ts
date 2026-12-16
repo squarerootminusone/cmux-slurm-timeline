@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { assemble, FAMILIES, pack } from '../src/assemble.ts';
 import type { PanelJob, PanelSection } from '../src/types.ts';
-import { idleFromIoreg, shouldWrite } from '../src/poll.ts';
+import { certCleared, idleFromIoreg, shouldWrite } from '../src/poll.ts';
 import { fetchBoard, parseBoard, resolveRef } from '../src/cockpit.ts';
 import { classify, DEFAULT_CLUSTERS, loadConfig, type ClusterRule } from '../src/config.ts';
 import { threadsFromSessions } from '../src/cmux.ts';
@@ -434,6 +434,16 @@ test('the panel is rewritten at once only for what you want to see now', () => {
   const just = { ...prev, writtenAt: NOW - 30 };
   assert.equal(shouldWrite(just, { a: 'done', b: 'done' }, '[]', 'v', NOW), false, 'not again right after a write');
   assert.equal(shouldWrite(just, same, '[]', 'v2', NOW), true, 'unless the view changed');
+});
+
+test('a renewed certificate clears its warning without waiting', () => {
+  const warn = '[[["CSCS","ssh certificate expires","warn"]],[]]';
+  assert.equal(certCleared(warn, '[[],[]]'), true);
+  assert.equal(certCleared(warn, warn), false);
+  assert.equal(certCleared(warn, '[[["Jed","ssh certificate expires","warn"]],[]]'), true, 'another cluster still warns');
+  assert.equal(certCleared('[[],[]]', warn), false, 'a new warning can wait');
+  assert.equal(certCleared('[[["CSCS","unreachable","warn"]],[]]', '[[],[]]'), false);
+  assert.equal(certCleared('', '[[],[]]'), false, 'nothing written yet');
 });
 
 test('input idle time comes from the HID registry, and a missing one does not block writes', () => {

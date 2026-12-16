@@ -34,6 +34,13 @@ mkdir -p "$HOME/.config/cmux-jobs" "$(dirname "$PLIST")"
 # One pass in the foreground first, so a broken config shows here and not only in the log.
 "$NODE" "$ROOT/src/poll.ts"
 
+# Certificates to watch: renewing one runs a pass at once, so its warning goes away.
+CERTS="$("$NODE" --input-type=module -e '
+  const { loadConfig, expandHome } = await import(process.argv[1]);
+  for (const c of loadConfig().clusters) if (c.certFile)
+    console.log(`<string>${expandHome(c.certFile).replace(/&/g, "&amp;").replace(/</g, "&lt;")}</string>`);
+' "$ROOT/src/config.ts")"
+
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -43,6 +50,8 @@ cat > "$PLIST" <<EOF
   <key>ProgramArguments</key>
   <array><string>$NODE</string><string>$ROOT/src/poll.ts</string></array>
   <key>StartInterval</key><integer>30</integer>
+  <key>WatchPaths</key><array>$CERTS</array>
+  <key>ThrottleInterval</key><integer>1</integer>
   <key>RunAtLoad</key><true/>
   <key>Nice</key><integer>10</integer>
   <key>EnvironmentVariables</key>
