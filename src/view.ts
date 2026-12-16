@@ -259,11 +259,13 @@ function timesOf(j: PanelBar): [line: string, small: string] {
   const queued = j.state === 'queued';
   const start = queued ? Math.max(j.start, t) : j.start;
   const starts = !queued ? clockAt(start) : start > t ? `~${clockAt(start)}` : 'now';
-  const small = queued ? `${start > t ? `starts in ${ago(start - t)}` : 'due to start'} · ${from}` : from;
+  const small = queued ? `${start - t >= 60 ? `starts in ${ago(Math.floor(start / 60) * 60 - t)}` : 'due to start'} · ${from}` : from;
   if (!j.basis) return [`from ${starts}`, small];
-  const end = queued ? start + j.duration : j.end;
+  // In whole minutes, as the clock times show them: 15:46:45 is 30 min from 15:16.
+  const end = Math.floor((queued ? start + j.duration : j.end) / 60) * 60;
   const ends = (end > t && j.basis !== 'limit' ? '~' : '') + clockAt(end);
-  return [`${starts} to ${ends} (${end > t ? `in ${ago(end - t)}` : `${ago(t - end)} over`})`, small];
+  const gap = end > t ? `in ${ago(end - t)}` : end === t ? 'due now' : `${ago(t - end)} over`;
+  return [`${starts} to ${ends} (${gap})`, small];
 }
 
 /* What a job is, shown above it while the pointer is on it. cmux ignores `.help` in JS sidebars and

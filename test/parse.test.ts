@@ -462,6 +462,19 @@ test('ETA lines: what an agent may write, and what is not one', () => {
   assert.equal(saidEnd({ at: 300, run: 600, done: 900 }, 200), 900);
 });
 
+test('ETA lines: joined units, a basis naming other times, and many ids with no colon', () => {
+  const at = new Date(2026, 11, 16, 15, 0).getTime() / 1000;
+  assert.equal(etasIn('ETA 4208449: ~1h20m run', at)['4208449']!.run, 4800);
+  assert.equal(etasIn('ETA 4208449: 1d2h run', at)['4208449']!.run, 93600);
+  assert.deepEqual(etasIn('ETA 4208449: done ~16:40 (prev run 3 h total)', at)['4208449'], { at, done: new Date(2026, 11, 16, 16, 40).getTime() / 1000 });
+  const ids = Array.from({ length: 60 }, (_, i) => 4208449 + i);
+  const t0 = performance.now();
+  assert.deepEqual(etasIn(`ETA ${ids.join(', ')} — all ~25 min run`, at), {});
+  assert.deepEqual(etasIn(`ETA ${ids.join('')}9 ~25 min run`, at), {});
+  assert.ok(performance.now() - t0 < 100, 'no backtracking blow-up');
+  assert.equal(Object.keys(etasIn(`ETA ${ids.join(', ')}: ~25 min run`, at)).length, 60);
+});
+
 test('ETAs are read from what the agent wrote, in Claude and Codex transcripts', () => {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cmuxj-')), 't.jsonl');
   const text = (t: string) => [{ type: 'text', text: t }];
@@ -508,6 +521,51 @@ test('a live job ends by its thread, else by past runs, else at its limit', () =
   assert.deepEqual(of('5008'), ['limit', 4200, null], 'it outlasted the past runs');
   assert.deepEqual(of('5009'), ['limit', 6600, null], 'never past the limit');
   assert.deepEqual(of('5010'), ['limit', 6600, null], 'jobs nobody named are not alike');
+});
+
+test('an ETA names no cluster: the thread\'s own job of that id, else the only one', () => {
+  const job = (id: string) => ({ id, name: 'x', state: 'running' as const, raw: 'RUNNING', submit: NOW - 600, start: NOW - 600, end: null, limit: 7200, reason: '', tasks: 1, tasksDone: 0, gpus: 1 });
+  const sub = (cmd: string) => ({ jobId: '4208449', at: NOW - 600, cmd, name: 'x', ssh: null, wrapper: null, target: cmd });
+  const said = { 4208449: { at: NOW - 60, done: NOW + 1000 } };
+  const run = (threads: Parameters<typeof assemble>[0]['threads']) => assemble({
+    now: NOW, span: 8, before: 12, after: 24, recent: 6, track: 240, rules: RULES, board: null, colors: {}, notices: [], threads,
+    polls: { Kuma: { at: NOW, okAt: NOW, error: null, jobs: { 4208449: job('4208449') } }, Lyra: { at: NOW, okAt: NOW, error: null, jobs: { 4208449: job('4208449') } } },
+  }).threads.flatMap((t) => t.jobs.map((j) => `${j.cluster}:${j.saidAt !== null}`));
+  const kuma = { workspaceId: 'A', title: 'a', surfaceId: null, refs: [], subs: [sub('ssh kuma')] };
+  const lyra = { workspaceId: 'B', title: 'b', surfaceId: null, refs: [], subs: [sub('ssh lyra')] };
+  assert.deepEqual(run([{ ...kuma, etas: said }, lyra]), ['Kuma:true', 'Lyra:false']);
+  assert.deepEqual(run([kuma, lyra, { workspaceId: 'C', title: 'c', surfaceId: null, refs: [], subs: [], etas: said }]), ['Kuma:false', 'Lyra:false'], 'two jobs of that id: neither');
+  assert.deepEqual(run([kuma, { workspaceId: 'C', title: 'c', surfaceId: null, refs: [], subs: [], etas: said }]), ['Kuma:true'], 'checked on from another thread');
+});
+
+test('a run\'s ETA stops where its allocation\'s time limit ends it', () => {
+  const b = parseBoard({ ideas: [{ id: 'i', slug: 'i', title: 'I', experiments: [
+    { id: 'r', title: 'the run', status: 'running', runningSince: (NOW - 3600) * 1000, timings: { estimateMin: 240 }, system: { provider: 'CSCS clariden', notes: 'job 3722338' } },
+  ] }] }, 'https://c');
+  const jobs = { '3722338': { id: '3722338', name: 'x', state: 'running' as const, raw: 'RUNNING', submit: NOW - 3 * 3600, start: NOW - 3 * 3600, end: null, limit: 4 * 3600, reason: '', tasks: 1, tasksDone: 0, gpus: 1 } };
+  const panel = assemble({
+    now: NOW, span: 8, before: 12, after: 24, recent: 6, track: 240, rules: RULES, board: b, colors: {}, notices: [],
+    threads: [{ workspaceId: 'W', title: 't', surfaceId: null, refs: [{ target: 'I', experiment: 'the run', at: NOW - 100 }], etas: { 3722338: { at: NOW - 60, done: NOW + 7200 } },
+      subs: [{ jobId: '3722338', at: NOW - 3 * 3600, cmd: 'cscs.sh sbatch', name: 'x', ssh: null, wrapper: null, target: 'cscs' }] }],
+    polls: { CSCS: { at: NOW, okAt: NOW, error: null, jobs } },
+  });
+  const r = panel.threads[0]!.jobs.find((j) => j.key === 'cockpit:r')!;
+  assert.deepEqual([r.end - NOW, r.basis], [3600, 'limit']);
+});
+
+test('a run the board says is running, with no job, past its end and silent for a day, is listed, not drawn', () => {
+  const b = parseBoard({ ideas: [{ id: 'i', slug: 'i', title: 'I', experiments: [
+    { id: 'old', title: 'Old one', status: 'running', runningSince: (NOW - 3 * 86400) * 1000, timings: { estimateMin: 90 }, system: { provider: 'CSCS clariden' }, progress: { pct: 0.9, updatedAt: (NOW - 2 * 86400) * 1000 } },
+    { id: 'quiet', title: 'Quiet but young', status: 'running', runningSince: (NOW - 3 * 3600) * 1000, timings: { estimateMin: 90 }, system: { provider: 'CSCS clariden' } },
+    { id: 'long', title: 'Long one', status: 'running', runningSince: (NOW - 3 * 86400) * 1000, timings: { estimateMin: 6000 }, system: { provider: 'CSCS clariden' } },
+  ] }] }, 'https://c');
+  const panel = assemble({
+    now: NOW, span: 8, before: 12, after: 24, recent: 6, track: 240, rules: RULES, board: b, colors: {}, notices: [], polls: {},
+    threads: [{ workspaceId: 'W', title: 't', surfaceId: null, subs: [], refs: ['Old one', 'Quiet but young', 'Long one'].map((e) => ({ target: 'I', experiment: e, at: NOW - 100 })) }],
+  });
+  assert.deepEqual(panel.threads[0]!.jobs.map((j) => j.name).sort(), ['Long one', 'Quiet but young']);
+  const day = new Date((NOW - 2 * 86400) * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+  assert.deepEqual(panel.notices, [{ cluster: 'cockpit', level: 'info', text: `"Old one" is marked running, no news since ${day}` }]);
 });
 
 test('a job and its one cockpit run share the ETA; progress measured since outranks it', () => {

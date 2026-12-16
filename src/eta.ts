@@ -16,7 +16,7 @@ export interface SaidEta {
 }
 
 const UNIT: Record<string, number> = { d: 86400, h: 3600, m: 60, s: 1 };
-const DURATION = String.raw`\d+(?:\.\d+)?(?:\s*[-–]\s*\d+(?:\.\d+)?)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b`;
+const DURATION = String.raw`\d+(?:\.\d+)?(?:\s*[-–]\s*\d+(?:\.\d+)?)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])`;
 const PIECE = /(\d+(?:\.\d+)?)(?:\s*[-–]\s*(\d+(?:\.\d+)?))?\s*([dhms])/g;
 const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
@@ -43,7 +43,8 @@ function clock(at: number, hours: number, minutes: number, day: string | undefin
   return Math.floor(d.getTime() / 1000);
 }
 
-const LINE = /^[\s>*_`-]*ETA[\s*_`]+(?:jobs?\s+)?((?:#?\d{3,}[\s,&*_`]*(?:and\s+)?)+):[\s*_`]*(.+)$/gim;
+// Ids are whole digit runs with a separator between them: a line with no colon must fail fast.
+const LINE = /^[\s>*_`-]*ETA[\s*_`]+(?:jobs?\s+)?(#?\d{3,}(?!\d)(?:[\s,&*_`]+(?:and\s+)?#?\d{3,}(?!\d))*)[\s*_`]*:[\s*_`]*(.+)$/gim;
 const RUN = new RegExp(String.raw`((?:${DURATION}[\s,]*(?:and\s+)?)+)\s*(?:run\b|total\b)`, 'i');
 const DONE = new RegExp(
   String.raw`\bdone\b[^\d\n(]{0,12}?(?:(sun|mon|tue|wed|thu|fri|sat)[a-z]*\s+)?(\d{1,2}\s+(?:${MONTHS.join('|')})[a-z]*\s+)?(\d{1,2}):(\d{2})\b`, 'i');
@@ -52,7 +53,8 @@ const DONE = new RegExp(
 export function etasIn(text: string, at: number): Record<string, SaidEta> {
   const out: Record<string, SaidEta> = {};
   for (const m of text.matchAll(LINE)) {
-    const rest = m[2]!;
+    // The basis in brackets may name other runs' times: "(the last run took 3 h total)".
+    const rest = m[2]!.split('(')[0]!;
     const run = seconds(RUN.exec(rest)?.[1] ?? '') || undefined;
     const t = DONE.exec(rest);
     const done = t ? clock(at, Number(t[3]), Number(t[4]), t[1], t[2]) : undefined;

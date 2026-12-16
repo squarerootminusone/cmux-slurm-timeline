@@ -70,6 +70,7 @@ export const FAMILIES = [
    reloads the panel (and resets its zoom). */
 const STEP = 1800;
 const stepped = (t: number) => Math.floor(t / STEP) * STEP;
+const STALE_SECONDS = 86400;
 
 /* Which cluster a submission went to: the command that ran sbatch first, then the ssh host it
    used, then the wrapper script it went through (where its own ssh lines go, else named after its
@@ -122,12 +123,29 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
   for (const r of inp.board?.all ?? [])
     if (r.jobId && (runByJob.get(r.jobId)?.runningSince ?? -1) < (r.runningSince ?? 0)) runByJob.set(r.jobId, r);
 
-  // A job may be checked on, and given a new ETA, from another thread than its own.
+  // A job may be checked on, and given a new ETA, from another thread than its own. An ETA line names
+  // no cluster: it is the job of that id the thread submitted, else the only tracked job of that id.
+  const clustersOf = new Map<string, Set<string>>();
+  const track = (id: string, c: string | null) => {
+    if (c && c !== 'unknown') clustersOf.set(id, (clustersOf.get(id) ?? new Set()).add(c));
+  };
+  for (const t of inp.threads) for (const s of t.subs) track(s.jobId, clusterOfSub(s, rules));
+  for (const r of runs.values()) if (r.jobId) track(r.jobId, clusterOfRun(r, rules));
   const etas = new Map<string, SaidEta>();
-  for (const t of inp.threads)
-    for (const [id, e] of Object.entries(t.etas ?? {})) if (e.at > (etas.get(id)?.at ?? -1)) etas.set(id, e);
+  for (const t of inp.threads) {
+    const mine = new Map(t.subs.map((s) => [s.jobId, clusterOfSub(s, rules)]));
+    for (const [id, e] of Object.entries(t.etas ?? {})) {
+      const own = mine.get(id);
+      const cs = own && own !== 'unknown' ? [own] : [...(clustersOf.get(id) ?? [])];
+      if (cs.length !== 1) continue;
+      const key = `${cs[0]}#${id}`;
+      if (e.at > (etas.get(key)?.at ?? -1)) etas.set(key, e);
+    }
+  }
   const runsIn = new Map<string, number>();
-  for (const r of runs.values()) if (r.jobId) runsIn.set(r.jobId, (runsIn.get(r.jobId) ?? 0) + 1);
+  for (const r of runs.values()) if (r.jobId) runsIn.set(`${clusterOfRun(r, rules)}#${r.jobId}`, (runsIn.get(`${clusterOfRun(r, rules)}#${r.jobId}`) ?? 0) + 1);
+  // Runs the board says are running that nobody has heard from: listed once, not drawn.
+  const stale: PanelNotice[] = [];
 
   const threads: PanelThread[] = [];
   for (const t of inp.threads) {
@@ -160,8 +178,8 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
         url: run?.url ?? ideaUrl,
       });
       if (!job) return;
-      const said = etas.get(jobId);
-      if (said) applySaid(job, said, j?.limit ?? null);
+      const said = etas.get(`${cluster}#${jobId}`);
+      if (said) applySaid(job, said, j?.limit ?? null, j?.start != null && j.limit ? j.start + j.limit : null);
       allocs.set(key, { job, gpus: j?.gpus ?? 0 });
     };
     for (const [jobId, { sub, cluster }] of subByJob) allocBar(cluster, jobId, sub);
@@ -205,8 +223,16 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
       };
       // The job's ETA is its run's too when it holds just this one; progress measured since outranks it.
       const measuredAt = measured ? (r.updatedAt ?? 0) / 1000 : 0;
-      const said = r.jobId && runsIn.get(r.jobId) === 1 ? etas.get(r.jobId) : undefined;
-      if (said && said.at >= measuredAt) applySaid(job, said, alloc?.limit ?? null);
+      const said = r.jobId && runsIn.get(`${clusterOfRun(r, rules)}#${r.jobId}`) === 1 ? etas.get(`${cluster}#${r.jobId}`) : undefined;
+      // Slurm ends the run with its allocation, which may have started well before it.
+      if (said && said.at >= measuredAt) applySaid(job, said, alloc?.limit ?? null, alloc?.start != null && alloc.limit ? alloc.start + alloc.limit : null);
+      // No allocation to ask, past its end, and no word for a day: the board was not updated.
+      const heard = Math.max(since ?? 0, (r.updatedAt ?? 0) / 1000);
+      if (state === 'running' && !r.jobId && job.end < now && heard < now - STALE_SECONDS) {
+        const day = new Date(heard * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+        stale.push({ cluster: 'cockpit', level: 'info', text: `"${r.title}" is marked running, no news since ${day}` });
+        continue;
+      }
       runJobs.push({ lane: r.lane, job, measured: measuredAt });
     }
 
@@ -331,7 +357,7 @@ export function assemble(inp: AssembleInput): PanelData & { colors: Record<strin
     queues: Object.fromEntries(Object.entries(inp.queues ?? {}).sort(([a], [b]) => a.localeCompare(b))
       .flatMap(([c, q]) => ((q.okAt && q.lanes.length) || (q.error && allBars.some((b) => b.cluster === c))
         ? [[c, { okAt: q.okAt, error: q.error, lanes: q.lanes }]] : []))),
-    notices: inp.notices,
+    notices: [...inp.notices, ...stale],
     colors,
   };
 }
@@ -425,15 +451,15 @@ export function pack(units: Unit[], now: number, prefix: string): { lanes: numbe
   return { lanes: freeAt.length, bars: out };
 }
 
-/* Put the end its thread gave on a live job, never past the time limit that would kill it. */
-function applySaid(job: PanelJob, said: SaidEta, limit: number | null): void {
+/* Put the end its thread gave on a live job, never past `killAt`, when its time limit ends it. */
+function applySaid(job: PanelJob, said: SaidEta, limit: number | null, killAt: number | null): void {
   if (job.state === 'queued' && said.run !== undefined) {
     const duration = limit === null ? said.run : Math.min(said.run, limit);
     Object.assign(job, { duration, end: job.start === null ? 0 : job.start + duration, basis: 'estimate', saidAt: said.at });
   } else if (job.state === 'running' && job.start !== null) {
     const end = saidEnd(said, job.start);
     if (end === null) return;
-    const kill = limit === null ? Infinity : job.start + limit;
+    const kill = killAt ?? Infinity;
     Object.assign(job, end < kill ? { end, basis: 'estimate', saidAt: said.at } : { end: kill, basis: 'limit', saidAt: null });
   }
 }
