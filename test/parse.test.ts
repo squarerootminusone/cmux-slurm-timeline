@@ -16,7 +16,7 @@ import { nodeHours, parseUsage, SIZES_SPLIT } from '../src/usage.ts';
 import { HISTORY_HOURS } from '../src/zoom.ts';
 import { appendHistory, readHistory, toCsv } from '../src/history.ts';
 import { lanesFor, laneUse, optionOf, parseInfo, parseTest, queueDue, testQuery } from '../src/queues.ts';
-import { followersIn, gpusIn, limitSeconds, liveness, parseQuery, QUERY_SPLIT, stateOf } from '../src/slurm.ts';
+import { followersIn, gpusIn, limitSeconds, liveness, parseQuery, QUERY_SPLIT, stateOf, USAGE_SPLIT } from '../src/slurm.ts';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -572,4 +572,26 @@ test('queue counts follow the job interval while you have jobs on the cluster', 
   assert.equal(queueDue({ at: 0, mine: 0 }, 420, every, false), false);
   assert.equal(queueDue({ at: 0 }, 600, every, false), true);
   assert.equal(queueDue({ at: 0, mine: 8 }, 120, every, false), false);
+});
+
+test('a GPU-less job on a whole-node GPU partition holds its nodes\' GPUs; elsewhere none', () => {
+  const out = [
+    // CSCS: queued and cancelled-before-start jobs carry no gres in either TRES.
+    '4216619|o-real|PENDING|1797550000|Unknown|Unknown|02:00:00|Resources||cpu=288,mem=450G,node=1|1|normal',
+    '4216571|o-real|CANCELLED by 3715|1797550000|Unknown|1797550100|02:00:00|None||cpu=288,mem=450G,node=1|2|normal,debug',
+    '4215761|o-vara|COMPLETED|1|2|3|02:00:00|None|billing=1,cpu=288,gres/gpu=4,node=1|cpu=288,node=1|1|normal',
+    '77|cpu-on-shared|RUNNING|1|2|Unknown|02:00:00|None|cpu=8,node=1|cpu=8,node=1|1|standard',
+    '78|copy|RUNNING|1|2|Unknown|02:00:00|None|cpu=1,node=1|cpu=1,node=1|1|xfer',
+    QUERY_SPLIT,
+    USAGE_SPLIT,
+    SIZES_SPLIT,
+    'normal*|288|gpu:4(S:0-3)|EXCLUSIVE', 'debug|288|gpu:4(S:0-3)|EXCLUSIVE', 'xfer|128|(null)|FORCE:10',
+    'standard|72|gpu:2|NO',
+  ].join('\n');
+  const jobs = parseQuery(out, new Set(['4216619', '4216571', '4215761', '77', '78']));
+  assert.equal(jobs.get('4216619')!.gpus, 4, 'queued: one whole node');
+  assert.equal(jobs.get('4216571')!.gpus, 8, 'two nodes, first partition listed');
+  assert.equal(jobs.get('4215761')!.gpus, 4, 'allocated TRES still wins');
+  assert.equal(jobs.get('77')!.gpus, 0, 'shared partition: asked for none, has none');
+  assert.equal(jobs.get('78')!.gpus, 0, 'no GPUs on the partition');
 });

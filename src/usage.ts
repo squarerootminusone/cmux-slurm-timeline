@@ -8,17 +8,19 @@ export type UsageSpan = [number, number | null, number];
 export const USAGE_DAYS = 30;
 export const SIZES_SPLIT = '@@cmux-jobs-sizes@@';
 
-/* `sinfo -h -o '%P|%c|%G'`: CPUs and GPUs per node by partition (`standard*` is the default;
-   `gpu:nvidia_b200:8(S:0-1)` → 8). */
-export function parseNodeSizes(text: string): Map<string, { cpus: number; gpus: number }> {
-  const sizes = new Map<string, { cpus: number; gpus: number }>();
+/* `sinfo -h -o '%P|%c|%G|%h'`: CPUs and GPUs per node by partition (`standard*` is the default;
+   `gpu:nvidia_b200:8(S:0-1)` → 8), and whether a job there gets whole nodes (OverSubscribe
+   EXCLUSIVE, as on CSCS: a job that asks for no GPUs still holds every GPU on its nodes). */
+export function parseNodeSizes(text: string): Map<string, { cpus: number; gpus: number; exclusive?: boolean }> {
+  const sizes = new Map<string, { cpus: number; gpus: number; exclusive?: boolean }>();
   for (const line of text.split('\n')) {
-    const [part, cpus, gres = ''] = line.trim().split('|');
+    const [part, cpus, gres = '', share = ''] = line.trim().split('|');
     if (!part || !Number(cpus)) continue;
     const gpus = Math.max(0, ...[...gres.matchAll(/gpu(?::[\w.-]+)*:(\d+)/g)].map((m) => +m[1]!));
     const name = part.replace(/\*$/, '');
     const prev = sizes.get(name);
-    sizes.set(name, { cpus: Math.max(prev?.cpus ?? 0, +cpus), gpus: Math.max(prev?.gpus ?? 0, gpus) });
+    const exclusive = /^EXCLUSIVE/i.test(share) && (prev?.exclusive ?? true);
+    sizes.set(name, { cpus: Math.max(prev?.cpus ?? 0, +cpus), gpus: Math.max(prev?.gpus ?? 0, gpus), exclusive });
   }
   return sizes;
 }

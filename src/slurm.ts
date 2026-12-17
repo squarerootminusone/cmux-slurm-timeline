@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import type { JobState } from './types.ts';
-import { parseUsage, SIZES_SPLIT, USAGE_DAYS, type UsageSpan } from './usage.ts';
+import { parseNodeSizes, parseUsage, SIZES_SPLIT, USAGE_DAYS, type UsageSpan } from './usage.ts';
 
 /* Read-only Slurm queries: sacct for the ids we track, squeue for expected start times.
    Times come back as epoch seconds through SLURM_TIME_FORMAT=%s. */
@@ -69,7 +69,7 @@ export function remoteQuery(ids: string[]): string {
   const list = ids.join(',');
   return [
     'export SLURM_TIME_FORMAT=%s',
-    `sacct -X -n -P -j ${list} --format=JobID,JobName,State,Submit,Start,End,Timelimit,Reason,AllocTRES,ReqTRES 2>/dev/null`,
+    `sacct -X -n -P -j ${list} --format=JobID,JobName,State,Submit,Start,End,Timelimit,Reason,AllocTRES,ReqTRES,NNodes,Partition 2>/dev/null`,
     `echo ${QUERY_SPLIT}`,
     `squeue -h -u "$USER" -o '%i|%j|%T|%V|%S|%e|%l|%r|%E' 2>/dev/null`,
     `echo ${USAGE_SPLIT}`,
@@ -82,24 +82,32 @@ export function remoteQuery(ids: string[]): string {
 export const USAGE_QUERY = [
   `sacct -X -n -P -u "$USER" -S now-${USAGE_DAYS}days -E now --format=JobID,Start,End,NNodes,Partition,AllocTRES 2>/dev/null`,
   `echo ${SIZES_SPLIT}`,
-  `sinfo -h -o '%P|%c|%G' 2>/dev/null`,
+  `sinfo -h -o '%P|%c|%G|%h' 2>/dev/null`,
 ].join('; ');
 
 /* Parse both halves and fold array tasks into one job per base id. */
 export function parseQuery(out: string, wanted: Set<string>): Map<string, SlurmJob> {
   const [acct = '', rest = ''] = out.split(QUERY_SPLIT);
   const queue = rest.split(USAGE_SPLIT)[0]!;
+  const sizes = parseNodeSizes(out.split(SIZES_SPLIT)[1] ?? '');
+  /* A job with no GPUs in its TRES (queued, or cancelled before it started, on a cluster where jobs
+     don't ask for GPUs) on a whole-node GPU partition still gets every GPU of its nodes. */
+  const wholeNodeGpus = (nodes: string, part: string): number => {
+    const size = sizes.get(part.split(',')[0] ?? '');
+    const n = Number(nodes);
+    return size?.exclusive && size.gpus && Number.isFinite(n) && n > 0 ? n * size.gpus : 0;
+  };
   const rows: { base: string; name: string; raw: string; submit: number | null; start: number | null; end: number | null; limit: number | null; reason: string; pendingArray: number; gpus: number }[] = [];
   for (const line of acct.split('\n')) {
     const f = line.trim().split('|');
     if (f.length < 8) continue;
-    const [jid, name, raw, submit, start, end, limit, reason, alloc = '', req = ''] = f as string[] as [string, string, string, string, string, string, string, string, string?, string?];
+    const [jid, name, raw, submit, start, end, limit, reason, alloc = '', req = '', nodes = '', part = ''] = f as string[] as [string, string, string, string, string, string, string, string, string?, string?, string?, string?];
     const base = jid.split(/[_.+]/)[0]!;
     if (!wanted.has(base)) continue;
     const arr = /_\[(\d+)-(\d+)(?:%\d+)?\]/.exec(jid);
     rows.push({
       base, name, raw, submit: epoch(submit), start: epoch(start), end: epoch(end), limit: limitSeconds(limit), reason,
-      pendingArray: arr ? +arr[2]! - +arr[1]! + 1 : 0, gpus: gpusIn(alloc) || gpusIn(req),
+      pendingArray: arr ? +arr[2]! - +arr[1]! + 1 : 0, gpus: gpusIn(alloc) || gpusIn(req) || wholeNodeGpus(nodes, part),
     });
   }
   // squeue knows expected start times for pending jobs; sacct does not.
