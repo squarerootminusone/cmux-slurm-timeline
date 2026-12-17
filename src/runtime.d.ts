@@ -72,3 +72,22 @@ declare const data: {
   clock(): { epoch: number; time: string } | undefined;
   workspaces(): LiveWorkspace[] | undefined;
 };
+
+/** What a `Canvas` draws: `items` in order (a rectangle, and one line of text when `text` is set,
+    cut to fit with an ellipsis) and `targets`, the parts that take hover cards (`tip`), clicks and
+    right-click menus; the last target under the pointer wins. Coordinates are the canvas's own. */
+interface CanvasItem {
+  x: number; y: number; w: number; h: number;
+  r?: number; fill?: string; stroke?: string; lineWidth?: number;
+  text?: string; size?: number; weight?: string; color?: string; mono?: boolean; align?: string;
+}
+interface CanvasTipLine { text: string; size?: number; weight?: string; color?: string; lines?: number; top?: number }
+interface CanvasTarget {
+  key: string; x: number; y: number; w: number; h: number;
+  /** What VoiceOver reads; else the card's first line. */
+  label?: string; cursor?: string; tip?: CanvasTipLine[]; menu?: { action: string; title: string }[];
+}
+interface CanvasContent { items: CanvasItem[]; targets: CanvasTarget[]; tipFill?: string; tipBorder?: string }
+/** One view drawing any number of shapes (cmux with the sidebar Canvas; undefined in older cmux, so
+    check `typeof Canvas`). `onTap` gets the target's key, and `action` for a menu choice. */
+declare const Canvas: (opts: { content: Bind<CanvasContent>; onTap?: (e: { key: string; action?: string }) => void }) => View;

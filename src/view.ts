@@ -136,16 +136,24 @@ const shownJobs = computed(() => shown().flatMap((t) => t.jobs.filter(inRange)))
 // keeps a view whose id it has seen. A reload that moves a view to a new id rebuilds it, which
 // stalls all of cmux for a second: one new job used to renumber everything after it. So threads,
 // sections, bars and the containers around them start at fixed ids, and a new job rebuilds only
-// itself. A skipped id is a node that is never shown. If the runtime stops exposing ids, this
-// does nothing.
+// itself. A skipped id is a node that is never shown, but cmux still makes and keeps it, so only
+// the bars in range when the panel loads get a slot: one for every bar of a week of history made
+// 16,000 such nodes at a 12 h zoom. If the runtime stops exposing ids, this does nothing.
+/* Bars are built oldest first (for their ids) and then drawn by lane, so that a bar's card, which
+   covers the lanes above it, is drawn over the bars there. Set once the panel is built. */
+const [built, setBuilt] = signal(false);
 const THREAD_IDS = 512;
-const SECTION_IDS = 128;
-const BAR_IDS = 30;
+const SECTION_IDS = 64;
+const BAR_IDS = 24; // a bar is about 20 nodes
 const nextId = () => Number((Rectangle() as View & { __nodeId?: string }).__nodeId?.slice(1));
+/* Only while the panel is first built: a reload starts again at the configured span, so what
+   zooming builds later never meets its ids again, and skipping them would only make nodes. */
 function skipIdsTo(target: number): void {
+  if (built()) return;
   while (nextId() < target);
 }
 function alignIds(multiple: number): number {
+  if (built()) return 0;
   const target = Math.ceil(nextId() / multiple) * multiple;
   skipIdsTo(target);
   return target;
@@ -230,11 +238,11 @@ const at = (x: () => number, y: number, content: View) =>
 
 /* Gridlines, once per section: a fixed set of slots whose positions follow the zoom; unused
    slots collapse. */
-function grid(height: number): View[] {
+function grid(height: () => number): View[] {
   return Array.from({ length: MAX_TICKS }, (_, i) =>
     Rectangle()
       .fill(() => (ticks()[i] === 0 ? '#7f7f7f80' : '#7f7f7f26'))
-      .frame(() => ({ width: i < ticks().length ? 1 : 0, height }))
+      .frame(() => ({ width: i < ticks().length ? 1 : 0, height: height() }))
       .marginLeading(() => (i < ticks().length ? tickX(ticks()[i]!) : 0)));
 }
 
@@ -349,39 +357,38 @@ function bar(j: PanelBar, geo: () => Geo, thread: () => PanelThread): View {
   return at(x, laneY(j.lane), whole);
 }
 
-/* Bars are built oldest first (for their ids) and then drawn by lane, so that a bar's card, which
-   covers the lanes above it, is drawn over the bars there. Set once the panel is built. */
-const [built, setBuilt] = signal(false);
 
-/* One cluster's lanes, as many as the jobs in range need; only the bars in range are built, but
-   each has its slot of ids. Oldest first, so that a new job comes last and moves nothing. */
-function section(sec: PanelSection, lanes: number, thread: () => PanelThread): View {
-  const height = laneY(lanes) - LANE_GAP;
+/* One cluster's lanes, as many as the jobs in range need; only the bars in range are built. Those
+   in range when it is built get a slot of ids each, oldest first, so that a new job comes last and
+   moves nothing; one that comes into range later (zooming out) takes whatever ids are next. */
+function section(sec: PanelSection, thread: () => PanelThread): View {
   const order = [...sec.bars].sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity));
-  const slot = new Map(order.map((b, i) => [b.bar, i]));
+  const slot = new Map<string, number>();
   const bars = computed(() => order.filter(inRange));
+  // Zooming changes how many lanes the bars in range need: the section grows or shrinks in place.
+  const lanes = computed(() => Math.max(1, ...bars().map((b) => b.lane + b.rows)));
+  const height = () => laneY(lanes()) - LANE_GAP;
   const drawn = () => (built() ? [...bars()].sort((a, b) => a.lane - b.lane) : bars());
-  const geos = computed(() => sectionGeometry(bars(), lanes));
+  const geos = computed(() => sectionGeometry(bars(), lanes()));
   alignIds(SECTION_IDS);
-  const stripes = VStack({ spacing: LANE_GAP }, Array.from({ length: lanes }, () => Rectangle().fill('#7f7f7f10').frame({ width: TRACK, height: ROW_H })));
+  const laneList = computed(() => Array.from({ length: lanes() }, (_, i) => i));
+  const stripes = VStack({ spacing: LANE_GAP }, [
+    ForEach({ items: laneList, key: (i) => String(i) }, () => Rectangle().fill('#7f7f7f10').frame({ width: TRACK, height: ROW_H })),
+  ]);
   const lines = grid(height);
   const first = alignIds(SECTION_IDS);
   const rows = ForEach({ items: drawn, key: (b) => b.bar }, (b) => {
     const j = b();
-    skipIdsTo(first + BAR_IDS * slot.get(j.bar)!);
+    if (!built() && !slot.has(j.bar)) slot.set(j.bar, slot.size);
+    if (slot.has(j.bar)) skipIdsTo(first + BAR_IDS * slot.get(j.bar)!);
     return bar(j, () => geos().get(j.bar) ?? HIDDEN, thread);
   });
   alignIds(SECTION_IDS);
-  return ZStack({ alignment: 'topLeading' }, [stripes, ...lines, rows]).frame({ width: TRACK, height });
+  return ZStack({ alignment: 'topLeading' }, [stripes, ...lines, rows]).frame(() => ({ width: TRACK, height: height() }));
 }
 
 function threadBlock(t: () => PanelThread): View {
-  // A section is rebuilt when zooming changes how many lanes its jobs in range need.
-  const sections = computed(() =>
-    t().sections.flatMap((sec) => {
-      const bars = sec.bars.filter(inRange);
-      return bars.length ? [{ sec, lanes: Math.max(...bars.map((b) => b.lane + b.rows)) }] : [];
-    }));
+  const sections = computed(() => t().sections.filter((sec) => sec.bars.some(inRange)));
   alignIds(THREAD_IDS);
   const header =
     HStack({ spacing: 6 }, [
@@ -396,9 +403,97 @@ function threadBlock(t: () => PanelThread): View {
       .help('Open this thread')
       .cursor('pointer')
       .onTap(() => openThread(t()));
-  const rows = ForEach({ items: sections, key: (s) => `${s.sec.cluster}:${s.lanes}` }, (s) => section(s().sec, s().lanes, t));
+  const rows = ForEach({ items: sections, key: (s) => s.cluster }, (s) => section(s(), t));
   alignIds(THREAD_IDS);
   return VStack({ spacing: 2, alignment: 'leading' }, [header, VStack({ spacing: 4, alignment: 'leading' }, [rows])]);
+}
+
+/* The timeline as one Canvas, where cmux has it: every thread, lane, gridline, bar and label is
+   drawn in a single view, and cmux finds the bar under the pointer itself. Built from views, each bar
+   is some twenty of them, and AppKit checks every view on screen three or four times per scroll
+   event: a busy panel made scrolling all of cmux lag. Same layout and cards as the views below. */
+const HEADER_H = 20;
+function timeline(): View {
+  const targets = new Map<string, { thread: PanelThread; bar?: PanelBar }>();
+  const content = (): CanvasContent => {
+    const items: CanvasItem[] = [];
+    const hits: CanvasTarget[] = [];
+    targets.clear();
+    let y = 0;
+    const threads = shown();
+    threads.forEach((t, ti) => {
+      if (ti) y += 6;
+      const count = countLine(t.jobs.filter(inRange));
+      const countW = Math.ceil(count.length * 5.5) + 4;
+      items.push({ x: 0, y: y + 6, w: TRACK - countW - 6, h: HEADER_H - 6, text: t.title, size: 11, weight: 'semibold' });
+      items.push({ x: TRACK - countW, y: y + 6, w: countW, h: HEADER_H - 6, text: count, size: 9, mono: true, color: 'tertiary', align: 'trailing' });
+      if (t.id !== OTHER) {
+        targets.set('thread:' + t.id, { thread: t });
+        hits.push({ key: 'thread:' + t.id, x: 0, y, w: TRACK, h: HEADER_H, cursor: 'pointer', label: `Open ${t.title}` });
+      }
+      y += HEADER_H + 2;
+      t.sections.filter((sec) => sec.bars.some(inRange)).forEach((sec, si) => {
+        if (si) y += 4;
+        const bars = [...sec.bars].filter(inRange).sort((a, b) => a.lane - b.lane);
+        const lanes = Math.max(1, ...bars.map((b) => b.lane + b.rows));
+        const height = laneY(lanes) - LANE_GAP;
+        for (let l = 0; l < lanes; l++) items.push({ x: 0, y: y + laneY(l), w: TRACK, h: ROW_H, fill: '#7f7f7f10' });
+        for (const h of ticks()) items.push({ x: tickX(h), y, w: 1, h: height, fill: h === 0 ? '#7f7f7f80' : '#7f7f7f26' });
+        const geos = sectionGeometry(bars, lanes);
+        for (const j of bars) {
+          const g = geos.get(j.bar) ?? HIDDEN;
+          const color = colorOf[j.group] ?? '#9AA3B2';
+          const top = y + laneY(j.lane);
+          const barH = j.rows * (ROW_H + LANE_GAP) - LANE_GAP;
+          const inset = (ROW_H - BAR_H) / 2;
+          items.push({ x: g.x0, y: top + inset, w: g.w, h: barH - 2 * inset, r: 3,
+            fill: color + ({ queued: '1F', running: '40', done: '30', failed: '30' } as const)[j.state],
+            stroke: j.state === 'queued' ? color : undefined });
+          if (g.shade > 0) items.push({ x: g.x0, y: top + inset, w: g.shade, h: barH - 2 * inset, r: 3, fill: color + (j.state === 'running' ? 'E6' : '66') });
+          if (g.labelW) items.push({ x: g.labelX, y: top, w: g.labelW, h: ROW_H, text: g.label, size: 10,
+            color: j.state === 'running' || j.state === 'queued' ? 'primary' : 'secondary' });
+          const x = g.labelW ? Math.min(g.x0, g.labelX) : g.x0;
+          const right = Math.max(g.x0 + g.w, g.labelW ? g.labelX + g.labelW : 0);
+          targets.set(j.bar, { thread: t, bar: j });
+          hits.push({ key: j.bar, x, y: top, w: right - x, h: barH, cursor: 'pointer', tip: tipOf(j),
+            menu: [
+              { action: 'cockpit', title: j.url ? 'Open in cockpit' : 'No cockpit run' },
+              { action: 'thread', title: 'Go to thread' },
+              { action: 'copy', title: j.jobId ? `Copy job id ${j.jobId}` : 'No job id' },
+            ] });
+        }
+        y += height;
+      });
+    });
+    return { items, targets: hits, tipFill: '#262626', tipBorder: '#7f7f7f80' };
+  };
+  const data = computed(content);
+  const height = computed(() => Math.max(0, ...data().items.map((i) => i.y + i.h)));
+  return Canvas({
+    content: data,
+    onTap: (e) => {
+      const hit = targets.get(e.key);
+      if (!hit) return;
+      const j = hit.bar;
+      if (!j) return openThread(hit.thread);
+      if (e.action === 'cockpit') return void (j.url && openURL(j.url));
+      if (e.action === 'copy') return void (j.jobId && clipboard.write(j.jobId));
+      openThread(hit.thread, j.surfaceId);
+    },
+  }).frame(() => ({ width: TRACK, height: height() }));
+}
+
+/* A job's hover card, the same lines as card() draws. */
+function tipOf(j: PanelBar): CanvasTipLine[] {
+  const facts = [j.cluster, j.jobId ? `job ${j.jobId}` : '', j.rows > 1 ? `${j.rows} lanes` : '', j.state, j.note].filter(Boolean).join(' · ');
+  const [when, basis] = timesOf(j);
+  return [
+    { text: j.name, size: 11, weight: 'semibold', color: 'white', lines: 2 },
+    ...(j.description ? [{ text: j.description, size: 10, color: 'white' }] : []),
+    { text: facts, size: 9, color: '#B0B0B0', lines: 2 },
+    { text: when, size: 13, weight: 'semibold', color: 'white', lines: 1, top: 4 },
+    { text: basis, size: 9, color: '#B0B0B0', lines: 1 },
+  ];
 }
 
 function countLine(jobs: PanelJob[]): string {
@@ -580,9 +675,13 @@ sidebar(() => {
     Text(() => (shownJobs().length ? '' : openBars().length ? 'No jobs in this range: zoom out.' : 'No jobs from open threads.'))
       .font(11).color('secondary').frame(() => ({ height: shownJobs().length ? 0 : 16 })),
   ];
-  alignIds(THREAD_IDS);
-  const threads = ForEach({ items: shown, key: (t) => t.id }, threadBlock);
-  alignIds(THREAD_IDS);
+  let threads: View;
+  if (typeof Canvas === 'function') threads = timeline();
+  else {
+    alignIds(THREAD_IDS);
+    threads = ForEach({ items: shown, key: (t) => t.id }, threadBlock);
+    alignIds(THREAD_IDS);
+  }
   setBuilt(true);
   const notices = D.notices.map((n) =>
     Text(() => noticeText(n))
