@@ -7,7 +7,7 @@ import { fetchBoard, type Board } from './cockpit.ts';
 import { CONFIG_DIR, STATE_FILE, expandHome, loadConfig, type Config } from './config.ts';
 import { appendHistory } from './history.ts';
 import { foldLedger, jobKey, readLedger, type Submission } from './ledger.ts';
-import { pollQueues, type ClusterQueues } from './queues.ts';
+import { pollQueues, queueDue, type ClusterQueues } from './queues.ts';
 import { pollSlurm, run } from './slurm.ts';
 import { pollRoster, type ClusterRoster } from './roster.ts';
 import type { PanelData, PanelNotice } from './types.ts';
@@ -219,12 +219,13 @@ export async function pass(cfg: Config, state: State, now = Math.floor(Date.now(
     const q = (state.queues[cluster] ??= { at: 0, okAt: null, error: null, lanes: [] });
     const rule = cfg.clusters.find((c) => c.name === cluster);
     // A renewed certificate may be what a failing probe was waiting for: ask again at once.
-    if (now - q.at < cfg.queueSeconds && !(q.error && changedAt(rule?.certFile) >= q.at)) return;
+    const live = (wanted.get(cluster)?.ids.size ?? 0) > 0;
+    if (!queueDue(q, now, cfg, live) && !(q.error && changedAt(rule?.certFile) >= q.at)) return;
     q.at = now;
     const res = await pollQueues(exec, rule?.lanes);
     if ('error' in res) q.error = res.error;
     else {
-      Object.assign(q, { okAt: now, error: null, lanes: res.lanes });
+      Object.assign(q, { okAt: now, error: null, lanes: res.lanes, mine: res.mine.size });
       if (res.usage) q.usage = res.usage;
       // A job cached as over that is queued or running again (requeued under the same id) is
       // asked about afresh on the next pass, even when nothing else there is live.

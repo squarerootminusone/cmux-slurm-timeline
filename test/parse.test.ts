@@ -15,7 +15,7 @@ import { threadsOf, OTHER_THREAD } from '../src/poll.ts';
 import { nodeHours, parseUsage, SIZES_SPLIT } from '../src/usage.ts';
 import { HISTORY_HOURS } from '../src/zoom.ts';
 import { appendHistory, readHistory, toCsv } from '../src/history.ts';
-import { lanesFor, laneUse, optionOf, parseInfo, parseTest, testQuery } from '../src/queues.ts';
+import { lanesFor, laneUse, optionOf, parseInfo, parseTest, queueDue, testQuery } from '../src/queues.ts';
 import { followersIn, gpusIn, limitSeconds, liveness, parseQuery, QUERY_SPLIT, stateOf } from '../src/slurm.ts';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -562,4 +562,14 @@ test('install --hook adds the hook once, keeps other hooks, and --remove takes o
   assert.deepEqual(withHook(added, cmd), added, 'adding again changes nothing');
   assert.deepEqual(withoutHook(added, cmd).hooks, { PreToolUse: [other] });
   assert.equal(hookCommand('/a b/scripts/hook.sh'), "'/a b/scripts/hook.sh'");
+});
+
+test('queue counts follow the job interval while you have jobs on the cluster', () => {
+  const every = { pollSeconds: 180, queueSeconds: 600 };
+  // Seven minutes after the last listing, as when the panel showed 4 running for 7.
+  assert.equal(queueDue({ at: 0, mine: 8 }, 420, every, false), true);
+  assert.equal(queueDue({ at: 0, mine: 0 }, 420, every, true), true);
+  assert.equal(queueDue({ at: 0, mine: 0 }, 420, every, false), false);
+  assert.equal(queueDue({ at: 0 }, 600, every, false), true);
+  assert.equal(queueDue({ at: 0, mine: 8 }, 120, every, false), false);
 });

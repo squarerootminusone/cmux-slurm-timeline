@@ -38,6 +38,16 @@ export interface ClusterQueues {
   lanes: QueueLane[];
   /** Your allocations for node-hours, as of okAt. */
   usage?: UsageSpan[];
+  /** How many jobs of yours the cluster listed, as of okAt. */
+  mine?: number;
+}
+
+/* Lane counts sit above the jobs' own bars, which follow pollSeconds: while you have jobs on a
+   cluster (by its last listing, or live in a thread) its lanes are asked about as often, so the
+   counts don't trail the bars by up to queueSeconds. An idle cluster waits queueSeconds. */
+export function queueDue(q: Pick<ClusterQueues, 'at' | 'mine'>, now: number, every: { pollSeconds: number; queueSeconds: number }, live: boolean): boolean {
+  const busy = live || (q.mine ?? 0) > 0;
+  return now - q.at >= (busy ? Math.min(every.pollSeconds, every.queueSeconds) : every.queueSeconds);
 }
 
 const SPLIT = '@@cmux-jobs-q@@';
